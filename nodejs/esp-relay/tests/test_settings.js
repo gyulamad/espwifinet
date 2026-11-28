@@ -15,6 +15,12 @@ function run() {
   assert.deepStrictEqual(empty.value, DEFAULT_SETTINGS);
   assert.strictEqual(empty.value.gpioPin, 5);
 
+  // #191 defaults: 1-second reporting, 3-second offline window
+  assert.strictEqual(DEFAULT_SETTINGS.statusIntervalMs, 1000);
+  assert.strictEqual(DEFAULT_SETTINGS.offlineAfterMs, 3000);
+  assert.strictEqual(empty.value.statusIntervalMs, 1000);
+  assert.strictEqual(empty.value.offlineAfterMs, 3000);
+
   // valid pin
   const p5 = validateSettings({ gpioPin: 5, names: { 'node-1': 'Boiler pump' } });
   assert.strictEqual(p5.ok, true);
@@ -36,22 +42,39 @@ function run() {
     assert.strictEqual(r.ok, false, `pin ${JSON.stringify(pin)} must be refused`);
   }
 
-  // statusIntervalMs bounds
+  // statusIntervalMs (#191): the 2000-600000 bounds are gone — any positive
+  // integer goes, old floor and old ceiling included; the type check stays
+  // (a 0/negative interval would busy-loop the node's report timer)
+  assert.strictEqual(validateSettings({ statusIntervalMs: 1000 }).ok, true);  // the new default
   assert.strictEqual(validateSettings({ statusIntervalMs: 2000 }).ok, true);
   assert.strictEqual(validateSettings({ statusIntervalMs: 600000 }).ok, true);
-  assert.strictEqual(validateSettings({ statusIntervalMs: 1000 }).ok, false);
-  assert.strictEqual(validateSettings({ statusIntervalMs: 600001 }).ok, false);
+  assert.strictEqual(validateSettings({ statusIntervalMs: 600001 }).ok, true);  // old ceiling is gone
+  assert.strictEqual(validateSettings({ statusIntervalMs: 1 }).ok, true);
+  assert.strictEqual(validateSettings({ statusIntervalMs: '2000' }).ok, true);  // numeric strings convert
+  for (const bad of [0, -5, 4.5, 'ten', null]) {
+    const r = validateSettings({ statusIntervalMs: bad });
+    assert.strictEqual(r.ok, false, `statusIntervalMs ${JSON.stringify(bad)} must be refused`);
+    assert.ok(r.errors[0].includes('positive integer'));
+  }
 
-  // offlineAfterMs (#36): bounds and the 3x-statusInterval rule
+  // offlineAfterMs (#191): the 30000-3600000 bounds AND the 3x-statusInterval
+  // floor are gone — any positive integer goes, default 3 seconds; the type
+  // check stays
+  assert.strictEqual(validateSettings({ offlineAfterMs: 3000 }).ok, true);   // the new default
   assert.strictEqual(validateSettings({ offlineAfterMs: 45000 }).ok, true);
-  assert.strictEqual(validateSettings({ offlineAfterMs: 30000 }).ok, true); // exactly 3x the default interval
+  assert.strictEqual(validateSettings({ offlineAfterMs: 29999 }).ok, true);   // old floor is gone
+  assert.strictEqual(validateSettings({ offlineAfterMs: 3600001 }).ok, true); // old ceiling is gone
   assert.strictEqual(validateSettings({ offlineAfterMs: '45000' }).ok, true); // numeric strings convert
-  assert.strictEqual(validateSettings({ offlineAfterMs: 29999 }).ok, false);
-  assert.strictEqual(validateSettings({ offlineAfterMs: 3600001 }).ok, false);
-  assert.strictEqual(validateSettings({ offlineAfterMs: 4.5 }).ok, false);
-  const w3x = validateSettings({ statusIntervalMs: 60000, offlineAfterMs: 60000 });
-  assert.strictEqual(w3x.ok, false);
-  assert.ok(w3x.errors[0].includes('3x statusIntervalMs'));
+  assert.strictEqual(validateSettings({ offlineAfterMs: 1 }).ok, true);
+  for (const bad of [0, -5, 4.5, 'ten', null]) {
+    const r = validateSettings({ offlineAfterMs: bad });
+    assert.strictEqual(r.ok, false, `offlineAfterMs ${JSON.stringify(bad)} must be refused`);
+    assert.ok(r.errors[0].includes('positive integer'));
+  }
+  // the 3x rule is gone: a window equal to the interval no longer errors (#191)
+  const noMore3x = validateSettings({ statusIntervalMs: 60000, offlineAfterMs: 60000 });
+  assert.strictEqual(noMore3x.ok, true);
+  assert.strictEqual(noMore3x.value.offlineAfterMs, 60000);
 
   // minLogLevel (#36): the three queue levels, nothing else
   assert.strictEqual(validateSettings({ minLogLevel: 'info' }).ok, true);

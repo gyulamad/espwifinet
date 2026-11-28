@@ -59,8 +59,9 @@ const LOG_DIR = envOr(process.env, 'LOG_DIR', path.join(__dirname, 'logs'));
 const FIRMWARE_DIR = envOr(process.env, 'FIRMWARE_DIR', path.join(__dirname, 'firmware'));
 
 // How long a node may stay silent (no status/pong) before the dashboard
-// shows it offline. Nodes report every settings.statusIntervalMs, so 3x that
-// covers a lost status without hiding a real outage for long.
+// shows it offline. #191: the seed value (config.js/env) has no enforced
+// ratio to the status interval any more — the settings page is the single
+// place the window is governed, defaults are 1s reports / 3s window.
 const OFFLINE_AFTER_MS = Number(envOr(process.env, 'OFFLINE_AFTER_MS', baseConfig.offlineAfterMs));
 
 // ── Discovery (task #160): how a node finds us again when the address it
@@ -334,17 +335,19 @@ const nodeServer = net.createServer((socket) => {
 });
 
 // ── Liveness sweep: flip records to offline when a node stopped speaking ──
-// The window is settings-driven since #36 (settings.offlineAfterMs, floor:
-// 3x the status interval). Until the operator saves settings for the first
-// time, config.js/env seeds it (that is also how the e2e suite shortens the
-// window with OFFLINE_AFTER_MS).
+// The window is settings-driven since #36. #191 removed the old 30000 floor:
+// any positive-integer window the settings page accepts is now honored (the
+// validator in lib/settings.js is the single source of that rule), so a
+// sub-second/short presence window works too. Until the operator saves
+// settings for the first time, config.js/env seeds it (that is also how the
+// e2e suite shortens the window with OFFLINE_AFTER_MS).
 function offlineAfterMs() {
   if (!settingsStore.existed) return OFFLINE_AFTER_MS;
   const s = settingsStore.get();
-  return Number.isInteger(s.offlineAfterMs) && s.offlineAfterMs >= 30000 ? s.offlineAfterMs : OFFLINE_AFTER_MS;
+  return Number.isInteger(s.offlineAfterMs) && s.offlineAfterMs >= 1 ? s.offlineAfterMs : OFFLINE_AFTER_MS;
 }
 
-setInterval(() => {
+function sweepOnce() {
   const now = Date.now();
   const windowMs = offlineAfterMs();
   for (const dev of fleet.values()) {
@@ -356,7 +359,24 @@ setInterval(() => {
       logs.append({ level: 'warn', device: dev.deviceId, msg: 'marked offline: no messages' });
     }
   }
-}, Math.min(OFFLINE_AFTER_MS, 15000));
+}
+
+// #191: the sweep re-schedules itself from the CURRENT window every round
+// (a static setInterval could only learn the window known at boot): a short
+// presence window is swept at least as often as the window itself, so the
+// "more often" presence the settings promise actually applies live. Clamped
+// to [250ms, 15000ms] so a tiny window cannot spin the sweep into a busy
+// loop and a long one keeps the pre-#191 15s cadence.
+function scheduleSweep() {
+  setTimeout(() => {
+    try {
+      sweepOnce();
+    } finally {
+      scheduleSweep();
+    }
+  }, Math.max(250, Math.min(offlineAfterMs(), 15000)));
+}
+scheduleSweep();
 
 // Ping nodes that are connected but quiet, so half-open TCP links (typical
 // behind NAT routers that dropped the mapping) surface as reconnections

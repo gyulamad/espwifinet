@@ -67,8 +67,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && $settings !== null) {
     $save = [
         'gpioPin' => $_POST['gpioPin'] ?? '',
         'gpioActiveHigh' => isset($_POST['gpioActiveHigh']),
-        'statusIntervalMs' => (int)($_POST['statusIntervalMs'] ?? 10000),
-        'offlineAfterMs' => (int)($_POST['offlineAfterMs'] ?? 45000),
+        'statusIntervalMs' => (int)($_POST['statusIntervalMs'] ?? 1000),
+        'offlineAfterMs' => (int)($_POST['offlineAfterMs'] ?? 3000),
         'minLogLevel' => (string)($_POST['minLogLevel'] ?? 'info'),
         'setupMode' => isset($_POST['setupMode']),
         'names' => [],
@@ -147,8 +147,8 @@ echo '<label class="check"><input type="checkbox" name="gpioActiveHigh"' . (!emp
 echo '</fieldset>' . "\n";
 echo '<fieldset>' . "\n";
 echo '<legend>Node reporting and presence</legend>' . "\n";
-echo '<label>Status interval, ms (2000–600000) — how often nodes report WiFi/heap <input name="statusIntervalMs" value="' . e($settings['statusIntervalMs'] ?? 10000) . '" inputmode="numeric" pattern="[0-9]{4,6}" required></label>' . "\n";
-echo '<label>Offline window, ms (30000–3600000, at least 3x the status interval) — silence before a node counts as offline <input name="offlineAfterMs" value="' . e($settings['offlineAfterMs'] ?? 45000) . '" inputmode="numeric" pattern="[0-9]{5,7}" required></label>' . "\n";
+echo '<label>Status interval, ms — how often nodes report WiFi/heap (default 1000) <input name="statusIntervalMs" value="' . e($settings['statusIntervalMs'] ?? 1000) . '" inputmode="numeric" pattern="[0-9]+" required></label>' . "\n";
+echo '<label>Offline window, ms — silence before a node counts as offline (default 3000) <input name="offlineAfterMs" value="' . e($settings['offlineAfterMs'] ?? 3000) . '" inputmode="numeric" pattern="[0-9]+" required></label>' . "\n";
 echo '<label>Lowest log level nodes queue for the relay <select name="minLogLevel">';
 foreach (['info', 'warn', 'error'] as $lvl) {
     echo '<option value="' . $lvl . '"' . (($settings['minLogLevel'] ?? 'info') === $lvl ? ' selected' : '') . '>' . $lvl . '</option>';

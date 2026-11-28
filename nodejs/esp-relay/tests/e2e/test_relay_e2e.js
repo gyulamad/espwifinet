@@ -454,22 +454,33 @@ async function main() {
   await step('the settings-driven offline window marks a silent node offline', async () => {
     // #36: the window the sweep uses comes from the settings page once a
     // save happened — shorten it here through the API and watch it apply.
-    const tooShort = await api(httpPort, 'POST', '/api/settings', { offlineAfterMs: 1500 });
-    assert.strictEqual(tooShort.status, 400); // below the 30000 floor
-    assert.ok(tooShort.json.errors.some((e) => e.includes('30000')));
-    const below3x = await api(httpPort, 'POST', '/api/settings', { statusIntervalMs: 60000, offlineAfterMs: 60000 });
-    assert.strictEqual(below3x.status, 400); // in bounds, but less than 3x the interval
-    assert.ok(below3x.json.errors.some((e) => e.includes('3x statusIntervalMs')));
+    // #191: the old 30000 floor, the old ceiling and the 3x rule are gone —
+    // only the positive-integer type check remains, so the refusals these
+    // steps used to pin now legitimately succeed; the refused inputs are the
+    // non-positive/non-integer ones.
+    const zero = await api(httpPort, 'POST', '/api/settings', { offlineAfterMs: 0 });
+    assert.strictEqual(zero.status, 400); // 0 is not a positive integer
+    assert.ok(zero.json.errors.some((e) => e.includes('positive integer')));
+    const fractional = await api(httpPort, 'POST', '/api/settings', { offlineAfterMs: 4.5 });
+    assert.strictEqual(fractional.status, 400);
+    assert.ok(fractional.json.errors.some((e) => e.includes('positive integer')));
+    const belowOld3x = await api(httpPort, 'POST', '/api/settings', { statusIntervalMs: 60000, offlineAfterMs: 60000 });
+    assert.strictEqual(belowOld3x.status, 200); // the 3x rule is gone (#191)
+    assert.strictEqual(belowOld3x.json.settings.offlineAfterMs, 60000);
 
-    const { json: win } = await api(httpPort, 'POST', '/api/settings', { statusIntervalMs: 10000, offlineAfterMs: 30000 });
+    // The old floor is now savable: a 1500 window rides the env-seeded
+    // OFFLINE_AFTER_MS and shortens the sweep (it re-schedules from the
+    // current window every round), so the silent node is caught in seconds.
+    const { json: win } = await api(httpPort, 'POST', '/api/settings', { statusIntervalMs: 1000, offlineAfterMs: 1500 });
     assert.strictEqual(win.ok, true);
-    assert.strictEqual(win.settings.offlineAfterMs, 30000);
+    assert.strictEqual(win.settings.offlineAfterMs, 1500);
+    assert.strictEqual(win.settings.statusIntervalMs, 1000);
 
     const node = new FakeNode(nodePort, 'node-silent');
     await node.connected;
     node.auth();
     await node.waitFor((m) => m.type === 'settings');
-    await sleep(34000); // 30000 window + sweep interval + margin
+    await sleep(4000); // 1500 window + 1500 sweep period (clamped >= 250ms) + margin
     const { json } = await api(httpPort, 'GET', '/api/status');
     const dev = json.devices.find((x) => x.deviceId === 'node-silent');
     assert.strictEqual(dev.online, false);

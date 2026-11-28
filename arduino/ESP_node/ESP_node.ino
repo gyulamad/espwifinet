@@ -221,7 +221,11 @@ static void onSettings(long pin, bool activeHigh, long statusMs, long minLevel) 
     nodeLog.logf(espnet::LOG_INFO, "settings: active level -> %s", activeHigh ? "high" : "low");
     gpioActiveHigh = activeHigh;
   }
-  if (statusMs >= 2000 && statusMs <= 600000 && statusMs != statusIntervalMs) {
+  // #191: the old 2000-600000 bounds are gone — the relay pushes whatever
+  // the operator picked on the settings page (its validator only guarantees
+  // a positive integer). The node keeps a >= 1 sanity check of its own so a
+  // malformed wire message can never turn the report timer into a busy loop.
+  if (statusMs >= 1 && statusMs != statusIntervalMs) {
     nodeLog.logf(espnet::LOG_INFO, "settings: status interval %ld -> %ld ms", statusIntervalMs, statusMs);
     statusIntervalMs = statusMs;
   }

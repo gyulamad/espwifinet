@@ -8,8 +8,8 @@
 //   {
 //     gpioPin: 5,                      // the GPIO leg every node switches (task: "one toggle ... on each esp")
 //     gpioActiveHigh: true,            // true: on = HIGH, off = LOW; false: inverted (some relay boards are active-low)
-//     statusIntervalMs: 10000,         // how often nodes report status
-//     offlineAfterMs: 45000,           // silence before a node counts as offline (>= 3x the status interval)
+//     statusIntervalMs: 1000,          // how often nodes report status (#191: default 1 second, no bounds)
+//     offlineAfterMs: 3000,            // silence before a node counts as offline (#191: default 3 seconds, no bounds, no 3x rule)
 //     minLogLevel: 'info',             // lowest level nodes queue for the relay (info | warn | error)
 //     names: { "<deviceId>": "Boiler" }   // friendly names, per device
 //   }
@@ -23,8 +23,8 @@ const { writeFileAtomic } = require('./util');
 const DEFAULT_SETTINGS = {
   gpioPin: 5,
   gpioActiveHigh: true,
-  statusIntervalMs: 10000,
-  offlineAfterMs: 45000,
+  statusIntervalMs: 1000, // #191: the requested default is 1 second
+  offlineAfterMs: 3000,   // #191: the requested default is 3 seconds
   minLogLevel: 'info',
   setupMode: false, // #135 v2: the SETUP_MODE maintenance switch (re-enter WiFi setup on next boot)
   names: {},
@@ -80,26 +80,33 @@ function validateSettings(input) {
     ? DEFAULT_SETTINGS.gpioActiveHigh
     : Boolean(input.gpioActiveHigh);
 
+  // statusIntervalMs (#191): the old 2000-600000 bounds are gone — the
+  // operator may pick any cadence. What stays is the TYPE check, not a
+  // business bound: a non-integer (or a number below 1, which would turn the
+  // node's report timer into a busy loop) is invalid input, not a
+  // "boundary". The #191 default is 1 second.
   const interval = Number(input.statusIntervalMs);
   if (input.statusIntervalMs === undefined) {
     value.statusIntervalMs = DEFAULT_SETTINGS.statusIntervalMs;
-  } else if (!Number.isInteger(interval) || interval < 2000 || interval > 600000) {
-    errors.push('statusIntervalMs must be an integer between 2000 and 600000');
+  } else if (!Number.isInteger(interval) || interval < 1) {
+    errors.push('statusIntervalMs must be a positive integer (milliseconds)');
   } else {
     value.statusIntervalMs = interval;
   }
 
-  // offlineAfterMs (#36, was config.js-only): how long a node may stay
-  // silent before the relay shows it offline and forces its link closed.
-  // The floor relative to the status cadence is a hard rule, not a warning:
-  // one lost status must not flip a live node to offline.
+  // offlineAfterMs (#36, was config.js-only; #191 reshaped): how long a node
+  // may stay silent before the relay shows it offline and forces its link
+  // closed. The old 30000-3600000 bounds and the 3x-statusInterval floor are
+  // GONE per #191 — only the positive-integer type check remains. NOTE the
+  // operator-facing consequence: a window shorter than the node's reporting
+  // cadence will flip live nodes offline between two reports; the #191
+  // defaults (1s interval, 3s window) are healthy 3x apart, custom pairs are
+  // the operator's call.
   const offline = Number(input.offlineAfterMs);
   if (input.offlineAfterMs === undefined) {
     value.offlineAfterMs = DEFAULT_SETTINGS.offlineAfterMs;
-  } else if (!Number.isInteger(offline) || offline < 30000 || offline > 3600000) {
-    errors.push('offlineAfterMs must be an integer between 30000 and 3600000');
-  } else if (offline < 3 * value.statusIntervalMs) {
-    errors.push('offlineAfterMs must be at least 3x statusIntervalMs (one lost status must not mark a node offline)');
+  } else if (!Number.isInteger(offline) || offline < 1) {
+    errors.push('offlineAfterMs must be a positive integer (milliseconds)');
   } else {
     value.offlineAfterMs = offline;
   }
