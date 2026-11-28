@@ -111,3 +111,51 @@ tbody tr:hover { background: #f8fafc; }
   th, td { white-space: normal; }
   button.toggle { font-size: 1.15rem; }
 }
+
+/* ── #189: registered-device cards, PIN toggles with the confirmation loader ── */
+.device-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 1rem; }
+.device-card { margin: 0; }
+.device-card.is-offline { border-left: 4px solid var(--bad); }
+.device-card.is-online { border-left: 4px solid var(--ok); }
+.device-head { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+.device-head h2 { margin: 0; font-size: 1.1rem; }
+.device-id { margin: 0.2rem 0 0.6rem; font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; }
+
+.pin-row { margin: 0.4rem 0; }
+button.pin-toggle {
+  display: inline-flex; align-items: center; gap: 0.7rem;
+  padding: 0.6rem 1.1rem; border-radius: 999px; font-size: 1.05rem;
+  width: 100%; justify-content: flex-start;
+}
+.pin-name { font-weight: 700; letter-spacing: 0.02em; }
+.toggle-knob { flex: 0 0 auto; }
+/* the rolling loader sits on the knob's circle: it spins from the click and
+   is removed the moment the relay confirms the new state (app.js) */
+.toggle.is-busy { cursor: progress; opacity: 0.85; }
+.toggle.is-busy .toggle-knob {
+  background: transparent; box-shadow: none;
+  border: 3px solid rgba(255, 255, 255, 0.35); border-top-color: #fff;
+  animation: toggle-spin 0.8s linear infinite;
+}
+@keyframes toggle-spin { to { transform: rotate(360deg); } }
+button.toggle:disabled { opacity: 0.85; }
+
+/* the Settings page's grouped PIN list */
+.pin-groups { display: flex; flex-direction: column; gap: 0.6rem; margin-top: 0.75rem; }
+.pin-group { border: 1px solid var(--line); border-radius: 0.5rem; padding: 0.6rem 0.8rem; }
+.pin-group h3 { margin: 0 0 0.4rem; font-size: 0.98rem; }
+.pin-list { list-style: none; margin: 0; padding: 0; }
+.pin-list li { display: flex; align-items: center; gap: 0.6rem; padding: 0.25rem 0; }
+.pin-chip {
+  display: inline-block; min-width: 5.5rem; text-align: center;
+  padding: 0.15rem 0.5rem; border-radius: 999px; font-size: 0.85rem; font-weight: 700;
+  background: #e2e8f0; color: #0f172a;
+}
+.row-action { display: inline-block; margin: 0; }
+.row-action button { margin-top: 0; padding: 0.3rem 0.8rem; font-size: 0.85rem; }
+.btn-danger { background: #b91c1c; }
+.btn-secondary { background: #475569; }
+
+@media (max-width: 640px) {
+  .device-grid { grid-template-columns: 1fr; }
+}

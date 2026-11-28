@@ -66,6 +66,65 @@ function run() {
   assert.strictEqual(snap[1].online, true);
   assert.strictEqual(snap[1].signalBars, 4);
   assert.strictEqual(snap[1].lastSeenAgoMs, 0);
+
+  // ── per-pin acknowledgements (#189) ──
+  const c = d.createDeviceInfo('c-node', now);
+  d.applyGpioAck(c, { type: 'gpio_ack', state: 'on', pin: 12 });
+  assert.deepStrictEqual(c.pinStates, { '12': 'on' });
+  assert.strictEqual(c.gpioState, 'on'); // legacy view rides along
+  assert.strictEqual(c.gpioPin, 12);
+  d.applyGpioAck(c, { type: 'gpio_ack', state: 'off', pin: 5 });
+  assert.deepStrictEqual(c.pinStates, { '12': 'on', '5': 'off' }); // per-pin map grows
+  d.applyGpioAck(c, { type: 'gpio_ack', state: 'on', pin: 12 });
+  assert.deepStrictEqual(c.pinStates, { '12': 'on', '5': 'off' }); // idempotent overwrite
+  // hostile acks change nothing
+  d.applyGpioAck(c, { type: 'gpio_ack', state: 'maybe', pin: 7 });
+  d.applyGpioAck(c, { type: 'gpio_ack', state: 'on', pin: 999 });
+  d.applyGpioAck(c, { type: 'gpio_ack', state: 'on' }); // no pin: legacy single-pin view only
+  assert.deepStrictEqual(c.pinStates, { '12': 'on', '5': 'off' });
+  assert.strictEqual(c.gpioState, 'on'); // the stateless-pin ack updates the legacy view
+  assert.strictEqual(c.gpioPin, 12); // ...but leaves the last known pin alone? no: no pin → untouched
+
+  // ── snapshot merge with the registry (#189) ──
+  const fleet2 = new Map();
+  const registered = {
+    registeredIds: new Set(['live', 'ghost']),
+    devicesById: new Map([['live', { registeredAt: 500 }], ['ghost', { registeredAt: 600 }]]),
+    pinsByDevice: { live: [5, 12], ghost: [4] },
+    desiredPinStates: { live: { '5': 'on', '12': 'off' }, ghost: { '4': 'on' } },
+  };
+  const live = d.createDeviceInfo('live', now);
+  live.ssid = 'net';
+  live.rssi = -50;
+  live.lastSeen = now - 1000;
+  d.applyGpioAck(live, { type: 'gpio_ack', state: 'on', pin: 5 });
+  fleet2.set('live', live);
+  const snap2 = d.buildSnapshot(fleet2, (id) => id, now + 1000, 45000, registered);
+  assert.strictEqual(snap2.length, 2);
+  assert.strictEqual(snap2[0].deviceId, 'ghost');
+  // the ghost: registered, never seen this boot — visible but offline
+  assert.strictEqual(snap2[0].registered, true);
+  assert.strictEqual(snap2[0].online, false);
+  assert.strictEqual(snap2[0].lastSeenAgoMs, null);
+  assert.deepStrictEqual(snap2[0].pins, [4]);
+  assert.deepStrictEqual(snap2[0].pinStates, {}); // nothing achieved yet
+  assert.deepStrictEqual(snap2[0].pinDesired, { '4': 'on' });
+  assert.strictEqual(snap2[0].registeredAt, 600);
+  assert.strictEqual(snap2[0].ssid, null); // no radio facts invented
+  // the live row: annotated with its registered legs and achieved states
+  assert.strictEqual(snap2[1].deviceId, 'live');
+  assert.strictEqual(snap2[1].registered, true);
+  assert.strictEqual(snap2[1].online, true);
+  assert.deepStrictEqual(snap2[1].pins, [5, 12]);
+  assert.deepStrictEqual(snap2[1].pinStates, { '5': 'on' }); // only acked pins show
+  assert.deepStrictEqual(snap2[1].pinDesired, { '5': 'on', '12': 'off' });
+  assert.strictEqual(snap2[1].registeredAt, 500);
+  // no registry argument: the snapshot keeps the pre-#189 shape (compat)
+  const snap3 = d.buildSnapshot(fleet2, (id) => id, now + 1000, 45000);
+  assert.strictEqual(snap3.length, 1);
+  assert.strictEqual(snap3[0].registered, false);
+  assert.deepStrictEqual(snap3[0].pins, []);
+  assert.deepStrictEqual(snap3[0].pinDesired, {});
 }
 
 module.exports = { run };

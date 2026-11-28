@@ -24,8 +24,8 @@ let server = null;
 let tmpDir = null;
 const failures = [];
 
-function startRelay() {
-  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'espwifinet-e2e-'));
+function startRelayOn(dataDirOverride) {
+  tmpDir = dataDirOverride || fs.mkdtempSync(path.join(os.tmpdir(), 'espwifinet-e2e-'));
   server = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
     cwd: ROOT,
     env: {
@@ -67,6 +67,13 @@ function startRelay() {
 function stopRelay() {
   if (server) server.kill('SIGTERM');
   if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+}
+
+// Kills the relay but keeps its data dir on disk (the restart-persistence
+// step starts a fresh relay on it).
+function stopRelayKeep() {
+  if (server) server.kill('SIGTERM');
+  server = null;
 }
 
 async function api(httpPort, method, urlPath, body, headers = {}) {
@@ -162,7 +169,7 @@ async function step(name, fn) {
 const IMAGE = Buffer.concat([Buffer.from([0xe9]), Buffer.alloc(100, 0x5a)]);
 
 async function main() {
-  const { nodePort, httpPort } = await startRelay();
+  let { nodePort, httpPort } = await startRelayOn();
 
   await step('http api rejects missing relay key', async () => {
     const res = await fetch(`http://127.0.0.1:${httpPort}/api/status`);
@@ -315,6 +322,117 @@ async function main() {
     node.close();
   });
 
+  // ── task #189: registered devices, registered pins, per-pin toggles ──
+  await step('device registration: validation, persistence, forget', async () => {
+    // an invalid id is refused
+    const bad = await api(httpPort, 'POST', '/api/devices/register', { deviceId: 'bad id' });
+    assert.strictEqual(bad.status, 400);
+
+    const reg = await api(httpPort, 'POST', '/api/devices/register', { deviceId: 'node-reg' });
+    assert.strictEqual(reg.json.ok, true);
+    assert.ok(reg.json.registry.devices['node-reg']);
+
+    // idempotent: a second register keeps the first registration date
+    const again = await api(httpPort, 'POST', '/api/devices/register', { deviceId: 'node-reg' });
+    assert.deepStrictEqual(
+      again.json.registry.devices['node-reg'],
+      reg.json.registry.devices['node-reg'],
+    );
+
+    // forgetting an unregistered device is a 400, forgetting a registered one works
+    const notThere = await api(httpPort, 'POST', '/api/devices/forget', { deviceId: 'node-ghost' });
+    assert.strictEqual(notThere.status, 400);
+    const gone = await api(httpPort, 'POST', '/api/devices/forget', { deviceId: 'node-reg' });
+    assert.strictEqual(gone.json.ok, true);
+    assert.ok(!gone.json.registry.devices['node-reg']);
+    await api(httpPort, 'POST', '/api/devices/register', { deviceId: 'node-reg' }); // re-register for the next steps
+  });
+
+  await step('pin registration: only registered devices, only sane pins', async () => {
+    const orphan = await api(httpPort, 'POST', '/api/pins/register', { deviceId: 'node-1', pin: 5 });
+    assert.strictEqual(orphan.status, 400); // never seen in this test's registry
+    assert.ok(orphan.json.errors[0].includes('not registered'));
+
+    const badPin = await api(httpPort, 'POST', '/api/pins/register', { deviceId: 'node-reg', pin: 99 });
+    assert.strictEqual(badPin.status, 400);
+
+    const ok = await api(httpPort, 'POST', '/api/pins/register', { deviceId: 'node-reg', pin: 12 });
+    assert.strictEqual(ok.json.ok, true);
+    assert.deepStrictEqual(ok.json.registry.pins['node-reg'], [12]);
+    const second = await api(httpPort, 'POST', '/api/pins/register', { deviceId: 'node-reg', pin: 5 });
+    assert.deepStrictEqual(second.json.registry.pins['node-reg'], [5, 12]);
+    // idempotent
+    const again = await api(httpPort, 'POST', '/api/pins/register', { deviceId: 'node-reg', pin: 5 });
+    assert.deepStrictEqual(again.json.registry.pins['node-reg'], [5, 12]);
+  });
+
+  await step('registered node connect: per-pin catch-up replaces the legacy global push', async () => {
+    const node = new FakeNode(nodePort, 'node-reg');
+    await node.connected;
+    node.auth();
+    await node.waitFor((m) => m.type === 'settings');
+    // both registered legs arrive with their desired state (default off)
+    const pin12 = await node.waitFor((m) => m.type === 'set_gpio' && m.pin === 12, 4000, 'catch-up pin 12');
+    assert.strictEqual(pin12.state, 'off');
+    const pin5 = await node.waitFor((m) => m.type === 'set_gpio' && m.pin === 5, 4000, 'catch-up pin 5');
+    assert.strictEqual(pin5.state, 'off');
+    // no legacy stateless set_gpio: a registered device's legs are exactly its registered pins
+    await sleep(400);
+    assert.ok(!node.received.some((m) => m.type === 'set_gpio' && m.pin === undefined));
+
+    // per-pin toggle: the command goes to THIS node, for THIS pin
+    const { json: toggled } = await api(httpPort, 'POST', '/api/gpio', { deviceId: 'node-reg', pin: 12, state: 'on' });
+    assert.strictEqual(toggled.ok, true);
+    assert.strictEqual(toggled.delivered, 1);
+    const cmd = await node.waitFor((m) => m.type === 'set_gpio' && m.pin === 12 && m.state === 'on', 4000, 'per-pin on');
+    assert.strictEqual(cmd.activeHigh, true);
+
+    // the loader's signal: the node's ack lands in the snapshot's pinStates
+    node.send({ type: 'gpio_ack', state: 'on', pin: 12 });
+    await sleep(300);
+    const { json } = await api(httpPort, 'GET', '/api/status');
+    const row = json.devices.find((x) => x.deviceId === 'node-reg');
+    assert.strictEqual(row.registered, true);
+    assert.deepStrictEqual(row.pins, [5, 12]);
+    assert.deepStrictEqual(row.pinStates['12'], 'on');
+    assert.deepStrictEqual(row.pinDesired['12'], 'on');
+
+    // toggling an unregistered leg is refused even for a registered device
+    const badLeg = await api(httpPort, 'POST', '/api/gpio', { deviceId: 'node-reg', pin: 13, state: 'on' });
+    assert.strictEqual(badLeg.status, 400);
+    // toggling a pin of an unregistered device is refused
+    const badDev = await api(httpPort, 'POST', '/api/gpio', { deviceId: 'node-1', pin: 5, state: 'on' });
+    assert.strictEqual(badDev.status, 400);
+
+    // forget one leg: it vanishes from the registry and the desired-state file
+    const forget = await api(httpPort, 'POST', '/api/pins/forget', { deviceId: 'node-reg', pin: 5 });
+    assert.strictEqual(forget.json.ok, true);
+    assert.deepStrictEqual(forget.json.registry.pins['node-reg'], [12]);
+    const afterForget = await api(httpPort, 'GET', '/api/status');
+    assert.deepStrictEqual(afterForget.json.devices.find((x) => x.deviceId === 'node-reg').pins, [12]);
+
+    // forget the device: its last leg cascades with it
+    const forgetDev = await api(httpPort, 'POST', '/api/devices/forget', { deviceId: 'node-reg' });
+    assert.strictEqual(forgetDev.json.ok, true);
+    assert.ok(!forgetDev.json.registry.pins['node-reg']);
+    const emptyRow = await api(httpPort, 'GET', '/api/status');
+    const rowGone = emptyRow.json.devices.find((x) => x.deviceId === 'node-reg');
+    assert.ok(!rowGone || rowGone.registered === false);
+    node.close();
+  });
+
+  await step('a registered device never vanishes from the board while the relay runs', async () => {
+    // registered, never connected in this run: the snapshot still carries it
+    await api(httpPort, 'POST', '/api/devices/register', { deviceId: 'node-offline' });
+    await api(httpPort, 'POST', '/api/pins/register', { deviceId: 'node-offline', pin: 14 });
+    const { json } = await api(httpPort, 'GET', '/api/status');
+    const row = json.devices.find((x) => x.deviceId === 'node-offline');
+    assert.ok(row, 'a registered device must show up before its first connect');
+    assert.strictEqual(row.registered, true);
+    assert.strictEqual(row.online, false);
+    assert.deepStrictEqual(row.pins, [14]);
+  });
+
   await step('firmware upload stores image; version + bin endpoints serve it', async () => {
     const { json: bad } = await api(httpPort, 'POST', '/api/firmware?version=1.0.1', Buffer.alloc(32, 1), { 'Content-Type': 'application/octet-stream' });
     assert.strictEqual(bad.errors.length, 1); // missing 0xE9
@@ -363,6 +481,22 @@ async function main() {
     const json = await res.json();
     assert.strictEqual(json.ok, true);
     assert.ok(json.nodes >= 5);
+  });
+
+  await step('a registered device survives a relay restart (the whole point of #189)', async () => {
+    // the registry lives in data/registry.json: kill the relay, start a
+    // fresh one on the SAME data dir — the in-memory fleet dies with the
+    // process, the registration must not.
+    stopRelayKeep();
+    ({ nodePort, httpPort } = await startRelayOn(tmpDir));
+    const { json } = await api(httpPort, 'GET', '/api/status');
+    const row = json.devices.find((x) => x.deviceId === 'node-offline');
+    assert.ok(row, 'registered device must survive the restart');
+    assert.strictEqual(row.registered, true);
+    assert.strictEqual(row.online, false);
+    assert.deepStrictEqual(row.pins, [14]);
+    const reconnected = await api(httpPort, 'GET', '/healthz');
+    assert.strictEqual(reconnected.json.ok, true);
   });
 
   stopRelay();

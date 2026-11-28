@@ -34,6 +34,36 @@ if ($system === null) {
 if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && $settings !== null) {
     requirePost();
 
+    // ── #189: the PIN registration actions (separate small forms below) ──
+    $pinAction = $_POST['action'] ?? '';
+    if ($pinAction === 'pin_register' || $pinAction === 'pin_forget') {
+        $deviceId = is_string($_POST['deviceId'] ?? null) ? $_POST['deviceId'] : '';
+        $pin = $_POST['pin'] ?? '';
+        if (!preg_match('/^[A-Za-z0-9._-]{1,64}$/', $deviceId)) {
+            $_SESSION['pins_errors'] = ['invalid device id'];
+        } elseif (!preg_match('/^\d{1,2}$/', (string)$pin) || (int)$pin > 33) {
+            $_SESSION['pins_errors'] = ['invalid pin — an integer between 0 and 33'];
+        } else {
+            $res = $relay->postJson('/api/pins/' . ($pinAction === 'pin_register' ? 'register' : 'forget'), [
+                'deviceId' => $deviceId, 'pin' => (int)$pin,
+            ]);
+            if ($res['ok'] && isset($res['body']['ok'])) {
+                $_SESSION['pins_notice'] = $pinAction === 'pin_register'
+                    ? 'GPIO ' . (int)$pin . ' registered on ' . $deviceId . ' — the dashboard may now toggle it.'
+                    : 'GPIO ' . (int)$pin . ' removed from ' . $deviceId . ' — the dashboard no longer toggles it.';
+                $warnings = is_array($res['body']['warnings'] ?? null) ? $res['body']['warnings'] : [];
+                if (count($warnings) > 0) {
+                    $_SESSION['pins_warnings'] = $warnings;
+                }
+            } else {
+                $bodyErrors = is_array($res['body']['errors'] ?? null) ? $res['body']['errors'] : [];
+                $_SESSION['pins_errors'] = [$bodyErrors[0] ?? ($res['error'] ?? 'The relay refused the request.')];
+            }
+        }
+        header('Location: settings.php#pins');
+        exit;
+    }
+
     $save = [
         'gpioPin' => $_POST['gpioPin'] ?? '',
         'gpioActiveHigh' => isset($_POST['gpioActiveHigh']),
@@ -74,6 +104,18 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && $settings !== null) {
 
 Layout::header('Settings', 'settings');
 Layout::messages($errors, $notices);
+
+// The #189 PIN-registration flash messages (separate forms, separate session
+// keys, so they never mix with the big settings save).
+$pinsErrors = isset($_SESSION['pins_errors']) && is_array($_SESSION['pins_errors']) ? $_SESSION['pins_errors'] : [];
+$pinsNotices = isset($_SESSION['pins_notice']) ? [$_SESSION['pins_notice']] : [];
+if (isset($_SESSION['pins_warnings']) && is_array($_SESSION['pins_warnings'])) {
+    foreach ($_SESSION['pins_warnings'] as $w) {
+        $pinsNotices[] = 'Saved, with warning: ' . $w;
+    }
+}
+unset($_SESSION['pins_errors'], $_SESSION['pins_notice'], $_SESSION['pins_warnings']);
+Layout::messages($pinsErrors, $pinsNotices);
 
 if ($settings === null) {
     Layout::footer();
@@ -126,6 +168,65 @@ if (count($allIds) === 0) {
 echo '</fieldset>' . "\n";
 echo '<button type="submit">Save settings</button>' . "\n";
 echo '</form>' . "\n";
+echo '</section>' . "\n";
+
+// ── Registered device PINs (#189) ──
+// The switchable legs per registered device: a grouped list (one group per
+// registered device) with a Forget button on every leg, plus the Register
+// PIN form (which pin on which device). Only legs registered HERE can be
+// toggled on the dashboard — that is what makes the dashboard's switches
+// safe, and a forgotten leg loses its toggle with it.
+$registeredDevices = [];
+if ($status['ok'] && is_array($status['body']['devices'] ?? null)) {
+    foreach ($status['body']['devices'] as $dev) {
+        if (!empty($dev['registered'])) {
+            $registeredDevices[] = $dev;
+        }
+    }
+}
+echo '<section class="card narrow" id="pins">' . "\n";
+echo '<h2>Registered device PINs</h2>' . "\n";
+echo '<p class="muted">Which GPIO leg of which device the dashboard may switch. Register a leg per device below; the node drives it and confirms every switch back to the dashboard.</p>' . "\n";
+if (count($registeredDevices) > 0) {
+    echo '<form method="post" action="settings.php" class="inline-form">' . "\n";
+    echo Auth::csrfField() . "\n";
+    echo '<input type="hidden" name="action" value="pin_register">' . "\n";
+    echo '<label>Device <select name="deviceId">';
+    foreach ($registeredDevices as $dev) {
+        echo '<option value="' . e($dev['deviceId']) . '">' . e($dev['name']) . '</option>';
+    }
+    echo '</select></label>' . "\n";
+    echo '<label>GPIO pin (0–33) <input name="pin" inputmode="numeric" pattern="[0-9]{1,2}" required></label>' . "\n";
+    echo '<button type="submit">Register PIN</button>' . "\n";
+    echo '</form>' . "\n";
+    echo '<div class="pin-groups">' . "\n";
+    foreach ($registeredDevices as $dev) {
+        $pins = isset($dev['pins']) && is_array($dev['pins']) ? $dev['pins'] : [];
+        echo '<div class="pin-group">' . "\n";
+        echo '<h3>' . e($dev['name']) . ' <span class="muted small">(' . e($dev['deviceId']) . ')</span></h3>' . "\n";
+        if (count($pins) > 0) {
+            echo '<ul class="pin-list">' . "\n";
+            foreach ($pins as $pin) {
+                echo '<li><span class="pin-chip">GPIO ' . e($pin) . '</span>';
+                echo '<form method="post" action="settings.php" class="row-action">';
+                echo Auth::csrfField();
+                echo '<input type="hidden" name="action" value="pin_forget">';
+                echo '<input type="hidden" name="deviceId" value="' . e($dev['deviceId']) . '">';
+                echo '<input type="hidden" name="pin" value="' . e($pin) . '">';
+                echo '<button type="submit" class="btn-danger">Forget</button>';
+                echo '</form>';
+                echo '</li>' . "\n";
+            }
+            echo '</ul>' . "\n";
+        } else {
+            echo '<p class="muted small">No legs registered — this device has no switches yet.</p>' . "\n";
+        }
+        echo '</div>' . "\n";
+    }
+    echo '</div>' . "\n";
+} else {
+    echo '<p class="muted">No devices registered yet — register one on the <a href="devices.php">Devices</a> page first; its legs are registered here afterwards.</p>' . "\n";
+}
 echo '</section>' . "\n";
 if ($system !== null) {
     echo '<section class="card narrow">' . "\n";

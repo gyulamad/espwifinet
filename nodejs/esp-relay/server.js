@@ -40,6 +40,7 @@ const baseConfig = (() => {
 const protocol = require('./lib/protocol');
 const devices = require('./lib/devices');
 const discovery = require('./lib/discovery');
+const registry = require('./lib/registry');
 const { SettingsStore } = require('./lib/settings');
 const { LogWriter } = require('./lib/logwriter');
 const { Throttle } = require('./lib/throttle');
@@ -101,6 +102,13 @@ ensureDir(FIRMWARE_DIR);
 
 const settingsStore = new SettingsStore(path.join(DATA_DIR, 'settings.json'), readJsonFile);
 for (const w of settingsStore.warnings) console.warn(`[settings] ${w}`);
+
+// The persistent fleet registry (#189): registered devices and their
+// registered GPIO legs survive relay restarts; the in-memory fleet map
+// below does not, and the snapshot merge is what keeps a registered node
+// visible while it is offline.
+const registryStore = new registry.RegistryStore(path.join(DATA_DIR, 'registry.json'), readJsonFile);
+for (const w of registryStore.warnings) console.warn(`[registry] ${w}`);
 
 const logs = new LogWriter(LOG_DIR);
 const logsWarning = (msg) => logs.append({ level: 'warn', device: 'relay', msg });
@@ -165,9 +173,27 @@ function gpioMessage() {
 }
 
 // Pushes settings + desired GPIO to one node (used on connect and on save).
+// A device with registered legs (#189) gets ONE set_gpio per registered pin
+// (its persisted desired state, default 'off') instead of the legacy global
+// message — its legs are exactly the ones the operator registered, nothing
+// else. Devices without registered pins keep the legacy behaviour unchanged.
 function pushConfig(deviceId) {
   sendToNode(deviceId, settingsMessage());
-  sendToNode(deviceId, gpioMessage());
+  const pins = registryStore.pinsFor(deviceId);
+  if (pins.length > 0) {
+    const s = settingsStore.get();
+    const pinStates = gpiostate.loadPinStates(GPIO_STATE_FILE, readJsonFile);
+    for (const pin of pins) {
+      sendToNode(deviceId, {
+        type: 'set_gpio',
+        state: gpiostate.desiredPinStateFor(pinStates, deviceId, pin),
+        pin,
+        activeHigh: s.gpioActiveHigh,
+      });
+    }
+  } else {
+    sendToNode(deviceId, gpioMessage());
+  }
 }
 
 // ── Node TCP server ──
@@ -294,8 +320,10 @@ const nodeServer = net.createServer((socket) => {
         break;
       }
       case 'gpio_ack':
-        dev.gpioState = msg.state === 'on' ? 'on' : 'off';
-        dev.gpioPin = Number.isInteger(msg.pin) ? msg.pin : dev.gpioPin;
+        // The node confirmed a leg's achieved state (#189): the per-pin map
+        // is what the dashboard's toggle loader waits for, and the single-pin
+        // legacy view rides along for the old API consumers.
+        devices.applyGpioAck(dev, msg);
         break;
       case 'pong':
         break; // markSeen already covered it
@@ -408,17 +436,159 @@ app.get('/api/status', (req, res) => {
     gpioPin: s.gpioPin,
     gpioActiveHigh: s.gpioActiveHigh,
     offlineAfterMs: offlineAfterMs(),
-    devices: devices.buildSnapshot(fleet, (id) => settingsStore.nameFor(id), Date.now(), offlineAfterMs()),
+    devices: devices.buildSnapshot(fleet, (id) => settingsStore.nameFor(id), Date.now(), offlineAfterMs(), registeredInfo()),
   });
 });
 
-// POST /api/gpio { state: "on" | "off" } — the one toggle.
+// The registry's snapshot-facing view (#189), assembled once per call so the
+// merge never aliases the live store: registeredIds/pinsByDevice feed the
+// row annotation, devicesById carries the registration dates, and the
+// desired per-pin states ride in from the persisted gpio state file.
+function registeredInfo() {
+  const reg = registryStore.get();
+  return {
+    registeredIds: new Set(Object.keys(reg.devices)),
+    devicesById: new Map(Object.entries(reg.devices)),
+    pinsByDevice: reg.pins,
+    desiredPinStates: gpiostate.loadPinStates(GPIO_STATE_FILE, readJsonFile),
+  };
+}
+
+// ── Device / PIN registration (#189) ──
+// Registered devices survive relay restarts and stay on the dashboard while
+// offline; their registered legs are the ONLY ones the dashboard can toggle.
+// Each endpoint validates strictly and returns the (fresh) registration.
+
+app.post('/api/devices/register', (req, res) => {
+  const deviceId = req.body && req.body.deviceId;
+  if (!registry.isDeviceIdValid(deviceId)) {
+    res.status(400).json({ errors: ['deviceId must be 1-64 characters of A-Za-z0-9._-'] });
+    return;
+  }
+  const result = registryStore.registerDevice(deviceId, Date.now());
+  if (!result.ok) {
+    res.status(400).json({ errors: result.errors });
+    return;
+  }
+  logs.append({ level: 'info', device: deviceId, msg: 'device registered (never forgotten until the operator forgets it)' });
+  res.json({ ok: true, registry: registryStore.get() });
+});
+
+app.post('/api/devices/forget', (req, res) => {
+  const deviceId = req.body && req.body.deviceId;
+  if (!registry.isDeviceIdValid(deviceId)) {
+    res.status(400).json({ errors: ['deviceId must be 1-64 characters of A-Za-z0-9._-'] });
+    return;
+  }
+  const result = registryStore.forgetDevice(deviceId);
+  if (!result.ok) {
+    res.status(400).json({ errors: result.errors });
+    return;
+  }
+  // The forgotten device's desired leg states leave the state file too.
+  gpiostate.dropDesiredPinState(GPIO_STATE_FILE, deviceId, undefined, readJsonFile, writeFileAtomic);
+  logs.append({ level: 'info', device: deviceId, msg: 'device forgotten by the operator (reconnects show it unregistered)' });
+  res.json({ ok: true, registry: registryStore.get() });
+});
+
+app.post('/api/pins/register', (req, res) => {
+  const deviceId = req.body && req.body.deviceId;
+  const pin = req.body && req.body.pin;
+  if (!registry.isDeviceIdValid(deviceId)) {
+    res.status(400).json({ errors: ['deviceId must be 1-64 characters of A-Za-z0-9._-'] });
+    return;
+  }
+  if (!registry.isPinAllowed(pin)) {
+    res.status(400).json({ errors: [`pin must be an integer between ${registry.PIN_MIN} and ${registry.PIN_MAX}`] });
+    return;
+  }
+  const result = registryStore.registerPin(deviceId, pin);
+  if (!result.ok) {
+    res.status(400).json({ errors: result.errors });
+    return;
+  }
+  for (const w of result.warnings || []) logsWarning(`pin ${pin} registered on ${deviceId} with warning: ${w}`);
+  logs.append({ level: 'info', device: deviceId, msg: `pin ${pin} registered — the dashboard may now toggle it` });
+  // A live node learns its new leg immediately (the push is idempotent).
+  if (connected.has(deviceId)) sendToNode(deviceId, {
+    type: 'set_gpio',
+    state: gpiostate.desiredPinStateFor(gpiostate.loadPinStates(GPIO_STATE_FILE, readJsonFile), deviceId, pin),
+    pin,
+    activeHigh: settingsStore.get().gpioActiveHigh,
+  });
+  res.json({ ok: true, registry: registryStore.get(), warnings: result.warnings || [] });
+});
+
+app.post('/api/pins/forget', (req, res) => {
+  const deviceId = req.body && req.body.deviceId;
+  const pin = req.body && req.body.pin;
+  if (!registry.isDeviceIdValid(deviceId)) {
+    res.status(400).json({ errors: ['deviceId must be 1-64 characters of A-Za-z0-9._-'] });
+    return;
+  }
+  if (!registry.isPinAllowed(pin)) {
+    res.status(400).json({ errors: [`pin must be an integer between ${registry.PIN_MIN} and ${registry.PIN_MAX}`] });
+    return;
+  }
+  const result = registryStore.forgetPin(deviceId, pin);
+  if (!result.ok) {
+    res.status(400).json({ errors: result.errors });
+    return;
+  }
+  gpiostate.dropDesiredPinState(GPIO_STATE_FILE, deviceId, pin, readJsonFile, writeFileAtomic);
+  logs.append({ level: 'info', device: deviceId, msg: `pin ${pin} forgotten — the dashboard no longer toggles it` });
+  res.json({ ok: true, registry: registryStore.get() });
+});
+
+// POST /api/gpio — two forms (task #189 kept the old one working):
+//   { state: "on" | "off" }                       legacy global toggle: the
+//        settings-defined leg on EVERY node, exactly as before #189;
+//   { deviceId, pin, state: "on" | "off" }        per-pin toggle: ONE
+//        registered leg of ONE registered device. The desired state is
+//        persisted per device+pin, the online node gets it at once, an
+//        offline one on its next reconnect, and the node's gpio_ack (which
+//        lands in the snapshot's pinStates) is what tells the dashboard the
+//        switching physically happened.
 app.post('/api/gpio', (req, res) => {
-  const state = req.body && req.body.state;
+  const body = req.body || {};
+  const state = body.state;
   if (!gpiostate.isGpioStateValid(state)) {
     res.status(400).json({ error: `state must be one of: ${gpiostate.GPIO_STATES.join(', ')}` });
     return;
   }
+
+  const perPin = body.deviceId !== undefined || body.pin !== undefined;
+  if (perPin) {
+    const deviceId = body.deviceId;
+    const pin = body.pin;
+    if (!registry.isDeviceIdValid(deviceId) || !registryStore.isRegistered(deviceId)) {
+      res.status(400).json({ error: 'unknown or unregistered deviceId — register the device first' });
+      return;
+    }
+    if (!Number.isInteger(pin) || pin < registry.PIN_MIN || pin > registry.PIN_MAX) {
+      res.status(400).json({ error: `pin must be an integer between ${registry.PIN_MIN} and ${registry.PIN_MAX}` });
+      return;
+    }
+    if (!registryStore.pinsFor(deviceId).includes(pin)) {
+      res.status(400).json({ error: `pin ${pin} is not registered for ${deviceId} — register it on the Settings page first` });
+      return;
+    }
+    const savedPin = gpiostate.applyDesiredPinState(GPIO_STATE_FILE, deviceId, pin, state, readJsonFile, writeFileAtomic);
+    if (!savedPin.ok) {
+      logsError(`could not persist pin state: ${savedPin.errors.join('; ')}`);
+    }
+    const delivered = sendToNode(deviceId, {
+      type: 'set_gpio',
+      state,
+      pin,
+      activeHigh: settingsStore.get().gpioActiveHigh,
+    }) ? 1 : 0;
+    logs.append({ level: 'info', device: deviceId, msg: `gpio pin ${pin} -> ${state} (delivered to ${delivered} node(s))` });
+    res.json({ ok: true, state, deviceId, pin, delivered });
+    return;
+  }
+
+  // legacy global path (unchanged behaviour for single-pin fleets)
   desiredGpio = state;
   const saved = gpiostate.saveGpioState(GPIO_STATE_FILE, state, readJsonFile);
   if (!saved.ok) {

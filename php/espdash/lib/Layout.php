@@ -10,7 +10,7 @@ function e($value)
 
 class Layout
 {
-    public static function header($title, $active)
+    public static function header($title, $active, $scripts = [])
     {
         // CSP without inline scripts/styles: the app keeps its JS and CSS in
         // assets/, so nothing can inject script through a data value.
@@ -29,6 +29,9 @@ class Layout
         echo '<meta name="viewport" content="width=device-width, initial-scale=1">' . "\n";
         echo '<title>' . e($title) . ' · ESP Wifi Network</title>' . "\n";
         echo '<link rel="stylesheet" href="assets/style.css">' . "\n";
+        foreach ($scripts as $src) {
+            echo '<script src="' . e($src) . '" defer></script>' . "\n";
+        }
         echo '</head>' . "\n";
         echo '<body>' . "\n";
         echo '<header class="topbar"><div class="wrap"><span class="brand">ESP Wifi Network</span>' . "\n";

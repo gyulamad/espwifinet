@@ -39,6 +39,7 @@ function createDeviceInfo(deviceId, now) {
     resetReason: null,
     gpioPin: null,      // pin the node says it is actually driving
     gpioState: null,    // 'on' | 'off' as the node last acknowledged
+    pinStates: {},      // per-pin 'on'|'off' as the node last acknowledged (#189: registered legs)
     // relay-side bookkeeping
     connectCount: 0,
     lastDisconnectReason: null,
@@ -69,6 +70,21 @@ function applyHelloMessage(dev, msg) {
   applyStatusMessage(dev, msg);
 }
 
+// Applies a per-pin acknowledgement onto the device record (#189): the node
+// confirms one leg's achieved state after a set_gpio — the dashboard's
+// loader stays up until THIS says the new state is really on the wire.
+// Unknown/malformed values leave the record untouched.
+function applyGpioAck(dev, msg) {
+  const state = msg.state === 'on' ? 'on' : msg.state === 'off' ? 'off' : null;
+  if (!state) return;
+  if (Number.isInteger(msg.pin) && msg.pin >= 0 && msg.pin <= 33) {
+    dev.pinStates = { ...dev.pinStates, [String(msg.pin)]: state };
+  }
+  // the single-pin view rides along (legacy /api/gpio consumers read it)
+  dev.gpioState = state;
+  if (Number.isInteger(msg.pin) && msg.pin >= 0 && msg.pin <= 33) dev.gpioPin = msg.pin;
+}
+
 // RSSI -> the 0-4 bar count the status page shows next to the signal.
 // (dBm bands: the usual consumer mapping, good enough for a dashboard.)
 function rssiToBars(rssi) {
@@ -84,30 +100,58 @@ function rssiToBars(rssi) {
 // device, offline ones included (the operator should see that a node exists
 // but is down, not just an empty table). Rows are sorted by device id for a
 // stable, diffable order; `nameFor` resolves friendly names from settings.
-function buildSnapshot(devicesMap, nameFor, now, offlineAfterMs) {
+//
+// `registered` (optional, task #189) merges the persistent registry in:
+//   { pinsByDevice: { id: [pins] }, registeredIds: Set(id) }
+// Registered devices the relay has not seen since this boot (or at all —
+// the registry survives restarts, the fleet map does not) get a synthetic
+// offline row, so "registered means never forgotten" holds across restarts.
+// Every row is annotated: registered: bool, pins: the device's registered
+// legs, pinStates: what the node last acknowledged per pin, pinDesired:
+// what the operator last asked for per pin.
+function buildSnapshot(devicesMap, nameFor, now, offlineAfterMs, registered = null) {
+  const registeredIds = registered ? registered.registeredIds : new Set();
   const rows = [];
-  for (const dev of devicesMap.values()) {
-    const online = dev.online && (now - dev.lastSeen) < offlineAfterMs;
+  const pushRow = (dev, fromRegistry) => {
+    const online = fromRegistry ? false : dev.online && (now - dev.lastSeen) < offlineAfterMs;
+    const pins = registered ? (registered.pinsByDevice[dev.deviceId] || []) : [];
+    const pinStates = fromRegistry ? {} : (dev.pinStates || {});
+    const regEntry = registered ? registered.devicesById.get(dev.deviceId) : null;
     rows.push({
       deviceId: dev.deviceId,
       name: nameFor(dev.deviceId),
       online,
-      lastSeenAgoMs: online ? 0 : Math.max(0, now - dev.lastSeen),
-      connectedAt: dev.connectedAt,
-      fwVersion: dev.fwVersion,
-      chip: dev.chip,
-      ip: dev.ip,
-      ssid: dev.ssid,
-      rssi: dev.rssi,
-      signalBars: rssiToBars(dev.rssi),
-      heapFree: dev.heapFree,
-      uptimeMs: dev.uptimeMs,
-      resetReason: dev.resetReason,
-      gpioPin: dev.gpioPin,
-      gpioState: dev.gpioState,
-      connectCount: dev.connectCount,
-      lastDisconnectReason: dev.lastDisconnectReason,
+      lastSeenAgoMs: online ? 0 : (fromRegistry ? null : Math.max(0, now - dev.lastSeen)),
+      registered: registeredIds.has(dev.deviceId),
+      pins,
+      pinStates: Object.fromEntries(pins.filter((p) => String(p) in pinStates).map((p) => [String(p), pinStates[String(p)]])),
+      pinDesired: registered ? (registered.desiredPinStates[dev.deviceId] || {}) : {},
+      connectedAt: fromRegistry ? null : dev.connectedAt,
+      fwVersion: fromRegistry ? null : dev.fwVersion,
+      chip: fromRegistry ? null : dev.chip,
+      ip: fromRegistry ? null : dev.ip,
+      ssid: fromRegistry ? null : dev.ssid,
+      rssi: fromRegistry ? null : dev.rssi,
+      signalBars: fromRegistry ? 0 : rssiToBars(dev.rssi),
+      heapFree: fromRegistry ? null : dev.heapFree,
+      uptimeMs: fromRegistry ? null : dev.uptimeMs,
+      resetReason: fromRegistry ? null : dev.resetReason,
+      gpioPin: fromRegistry ? null : dev.gpioPin,
+      gpioState: fromRegistry ? null : dev.gpioState,
+      connectCount: fromRegistry ? 0 : dev.connectCount,
+      lastDisconnectReason: fromRegistry ? null : dev.lastDisconnectReason,
+      registeredAt: regEntry ? regEntry.registeredAt : null,
     });
+  };
+  for (const dev of devicesMap.values()) {
+    pushRow(dev, false);
+  }
+  if (registered) {
+    for (const [deviceId, entry] of registered.devicesById) {
+      if (!devicesMap.has(deviceId)) {
+        pushRow({ deviceId, registeredAt: entry.registeredAt }, true);
+      }
+    }
   }
   rows.sort((a, b) => (a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : 0));
   return rows;
@@ -119,6 +163,7 @@ module.exports = {
   createDeviceInfo,
   applyStatusMessage,
   applyHelloMessage,
+  applyGpioAck,
   rssiToBars,
   buildSnapshot,
 };

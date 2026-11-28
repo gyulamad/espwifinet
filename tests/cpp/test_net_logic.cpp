@@ -1460,6 +1460,98 @@ static void testHttpRequestReader() {
 // to be caught — the same class of escape the #131 v2 work closed.)
 #include "../../arduino/ESP_node/ESP_node.ino"
 
+// ── task #189: the per-pin leg table ──
+static void testPinLegs() {
+  espnet::PinLegs legs;
+  assert(legs.count() == 0);
+  // an unknown leg reads as off — a leg nobody commanded must never read powered
+  assert(legs.on(5) == false);
+  // append + update
+  assert(legs.set(12, true));
+  assert(legs.count() == 1 && legs.pinAt(0) == 12 && legs.onAt(0) == true);
+  assert(legs.on(12) == true);
+  assert(legs.set(5, false));
+  assert(legs.count() == 2);
+  assert(legs.on(5) == false && legs.on(12) == true);
+  // the same pin updates in place, never duplicates
+  assert(legs.set(12, false));
+  assert(legs.count() == 2 && legs.on(12) == false);
+  assert(legs.set(12, true));
+  assert(legs.count() == 2 && legs.on(12) == true);
+  // the cap holds: 8 tracked legs, the 9th is refused
+  int filled = 2;
+  for (long pin = 20; pin < 40 && filled < espnet::PIN_LEGS_MAX; ++pin) {
+    if (legs.set(pin, true)) ++filled;
+  }
+  assert(filled == espnet::PIN_LEGS_MAX);
+  assert(legs.count() == espnet::PIN_LEGS_MAX);
+  assert(!legs.set(99, true)); // full table: the command is dropped, not stored
+  assert(legs.on(99) == false);
+  assert(legs.indexOf(99) == -1);
+}
+
+// ── task #189: the sketch's set_gpio handling — one command, one leg ──
+static void testSketchMultiPinGpio() {
+  // a clean slate as a boot leaves it
+  gpioPin = 5;
+  gpioActiveHigh = true;
+  gpioStateOn = false;
+  pinLegs = espnet::PinLegs();
+  Stream::serialOut.clear();
+
+  // a per-pin command tracks ITS leg and leaves the settings leg alone
+  onSetGpio("on", 12, true);
+  assert(pinLegs.count() == 1 && pinLegs.on(12) == true);
+  assert(gpioStateOn == false); // the settings leg (pin 5) was not touched
+  assert(gpioPin == 5);         // ...and the settings leg did not MOVE (the old code jumped to the pushed pin)
+  assert(gpioActiveHigh == true);
+
+  // the same leg toggles in place
+  onSetGpio("off", 12, true);
+  assert(pinLegs.count() == 1 && pinLegs.on(12) == false);
+  assert(gpioStateOn == false);
+
+  // a command on the settings leg updates BOTH views (status stays truthful)
+  onSetGpio("on", 5, true);
+  assert(pinLegs.on(5) == true && gpioStateOn == true);
+
+  // the settings push re-pointing the leg at a registered leg follows the
+  // table's state instead of resetting it
+  onSettings(12, true, 10000, -1); // gpioPin moves 5 -> 12 inside the hook
+  assert(gpioPin == 12);
+  assert(gpioStateOn == false); // pin 12 was last commanded off (above)
+  assert(pinLegs.on(12) == false);
+
+  // the legacy stateless command still lands on the settings leg
+  gpioPin = 5;
+  gpioStateOn = false;
+  const int legsBefore = pinLegs.count(); // 12 (commanded) + 5 (commanded) = 2
+  onSetGpio("on", -1, true);
+  assert(gpioStateOn == true);
+  assert(pinLegs.count() == legsBefore); // no phantom leg appeared
+  assert(pinLegs.on(5) == true); // the settings leg's table entry (from the pin-5 command above) followed
+
+  // a full table: the command is driven once, not tracked, and never stored
+  // (the fill goes through set() directly so the same pins work on both
+  // boards' ceilings; the commanded pin 14 is a real output leg on both)
+  pinLegs = espnet::PinLegs();
+  for (long p = 20; p < 20 + espnet::PIN_LEGS_MAX; ++p) assert(pinLegs.set(p, false));
+  Stream::serialOut.clear();
+  onSetGpio("on", 14, true);
+  assert(pinLegs.count() == espnet::PIN_LEGS_MAX); // nothing appended
+  assert(pinLegs.on(14) == false);
+  assert(Stream::serialOut.find("leg table full") != std::string::npos); // said so loudly
+
+  // a hostile pin (above the board ceiling) takes the legacy path, not a crash
+  Stream::serialOut.clear();
+  gpioPin = 5;
+  gpioStateOn = false;
+  pinLegs = espnet::PinLegs();
+  onSetGpio("on", 999, true);
+  assert(gpioStateOn == true); // settings leg command, as before #189
+  assert(pinLegs.count() == 0); // no leg appeared for the nonsense pin
+}
+
 static void testSketchCompiles() {
   setup(); // the stub boot: blank store, NO compiled list (v2) -> factory
   assert(effectiveCount == 0);
@@ -1645,6 +1737,10 @@ int main() {
   printf("PASS sketch compiles\n");
   testSketchBootsIntoJoinAfterSave();
   printf("PASS saved node boots into the normal flow\n");
+  testPinLegs();
+  printf("PASS per-pin leg table (#189)\n");
+  testSketchMultiPinGpio();
+  printf("PASS multi-pin gpio commands (#189)\n");
   printf("tests/cpp: all passed\n");
   return 0;
 }

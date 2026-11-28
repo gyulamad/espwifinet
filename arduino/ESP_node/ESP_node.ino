@@ -18,8 +18,10 @@
 //     the router gave the Pi a new one (relay_find.h, task #160),
 //   - report status (SSID, signal strength, heap, uptime, gpio) so the
 //     dashboard shows every board's connection state,
-//   - drive the settings-defined GPIO leg from the dashboard's single
-//     On/Off toggle (commands arrive on the same connection),
+//   - drive the GPIO legs the operator registered (#189): each registered
+//     leg arrives as its own set_gpio command on the same connection and is
+//     tracked in pins.h's table; the settings-defined leg keeps the legacy
+//     whole-node toggle behaviour (a set_gpio without a pin targets it),
 //   - log to the relay (remote_log.h) and keep itself updated over OTA
 //     (ota.h).
 //
@@ -39,6 +41,7 @@
 
 #include "net.h"
 #include "ota.h"
+#include "pins.h"
 #include "remote_log.h"
 
 // the node log is declared before everything that may report into it — the
@@ -181,7 +184,8 @@ static RelayFind relayFind(relayConfigStore, relayCfg,
 
 static long gpioPin = DEFAULT_GPIO_PIN;      // overridden by relay settings
 static bool gpioActiveHigh = DEFAULT_ACTIVE_HIGH;
-static bool gpioStateOn = false;             // desired state of the switch
+static bool gpioStateOn = false;             // desired state of the settings leg (status view)
+static espnet::PinLegs pinLegs;              // every registered leg the relay pushed (#189)
 static long statusIntervalMs = DEFAULT_STATUS_MS;
 static long minLogLevel = DEFAULT_MIN_LOG_LEVEL; // overridden by relay settings
 
@@ -190,10 +194,13 @@ static uint32_t nextConnectAttemptMs = 0;
 static uint32_t connectBackoffMs = espnet::CONNECT_BACKOFF_MIN_MS;
 
 // ── GPIO ──
+// The settings leg keeps its legacy behaviour; every registered leg the node
+// learned from a per-pin set_gpio is driven from its table entry (#189).
 static void applyGpio() {
-  pinMode((uint8_t)gpioPin, OUTPUT);
-  digitalWrite((uint8_t)gpioPin, gpioStateOn ? (gpioActiveHigh ? HIGH : LOW)
-                                             : (gpioActiveHigh ? LOW : HIGH));
+  espnet::writePinLevel(gpioPin, gpioStateOn, gpioActiveHigh);
+  for (int i = 0; i < pinLegs.count(); ++i) {
+    espnet::writePinLevel(pinLegs.pinAt(i), pinLegs.onAt(i), gpioActiveHigh);
+  }
 }
 
 static const char* gpioStateText() {
@@ -205,6 +212,10 @@ static void onSettings(long pin, bool activeHigh, long statusMs, long minLevel) 
   if (espnet::gpioPinAllowed(pin) && pin != gpioPin) {
     nodeLog.logf(espnet::LOG_INFO, "settings: gpio pin %ld -> %ld", gpioPin, pin);
     gpioPin = pin;
+    // If the new settings leg is one of the registered ones (#189), its
+    // registered state is the operator's intent for that leg — the single-pin
+    // status view follows the table instead of resetting it.
+    gpioStateOn = pinLegs.on(gpioPin);
   }
   if (activeHigh != gpioActiveHigh) {
     nodeLog.logf(espnet::LOG_INFO, "settings: active level -> %s", activeHigh ? "high" : "low");
@@ -219,13 +230,35 @@ static void onSettings(long pin, bool activeHigh, long statusMs, long minLevel) 
     minLogLevel = minLevel;
     nodeLog.setMinLevel((espnet::LogLevel)minLevel);
   }
-  applyGpio(); // the pin (or level) may have changed
+  applyGpio(); // the pin (or level) may have changed — all tracked legs re-level
 }
 
+// A set_gpio targets ONE leg: with a usable pin it is a registered leg
+// command (#189 — the leg keeps its identity, the table holds its state);
+// without one it is the legacy whole-node command and the settings leg is
+// the target, exactly as before #189. Either way the node ACKS what it
+// actually achieved, which is what the dashboard's toggle loader waits for.
 static void onSetGpio(const char* state, long pin, bool activeHigh) {
-  gpioStateOn = (strcmp(state, "on") == 0);
-  if (espnet::gpioPinAllowed(pin)) gpioPin = pin;
-  if (espnet::gpioPinAllowed(pin)) gpioActiveHigh = activeHigh;
+  const bool on = (strcmp(state, "on") == 0);
+  if (espnet::gpioPinAllowed(pin)) {
+    if (pin == gpioPin) gpioStateOn = on; // the status view stays truthful
+    if (!pinLegs.set(pin, on)) {
+      // The leg table is full: the command is driven once but cannot be
+      // tracked or re-applied later — say so, and do NOT ack (the
+      // dashboard's loader must not claim a state nothing keeps).
+      espnet::writePinLevel(pin, on, activeHigh);
+      nodeLog.logf(espnet::LOG_WARN, "gpio: pin %ld driven once, leg table full (%d) - state not tracked", pin, espnet::PIN_LEGS_MAX);
+      return;
+    }
+    gpioActiveHigh = activeHigh;
+    applyGpio();
+    nodeLog.logf(espnet::LOG_INFO, "gpio %s on pin %ld", on ? "on" : "off", pin);
+    relay.sendGpioAck(on ? "on" : "off", pin);
+    return;
+  }
+  // legacy path: no usable pin on the message — the settings leg is the target
+  gpioStateOn = on;
+  gpioActiveHigh = activeHigh;
   applyGpio();
   nodeLog.logf(espnet::LOG_INFO, "gpio %s on pin %ld", gpioStateText(), gpioPin);
   // ack so the dashboard shows the achieved state, not just the desired one

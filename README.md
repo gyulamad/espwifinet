@@ -2,8 +2,8 @@
 
 [![CI](https://github.com/gyulamad/espwifinet/actions/workflows/ci.yml/badge.svg)](https://github.com/gyulamad/espwifinet/actions/workflows/ci.yml)
 
-Base architecture for switching a GPIO leg on a fleet of ESP nodes from
-one dashboard toggle — the starting point for later home-automation
+Base architecture for switching GPIO legs on a fleet of ESP nodes from
+one dashboard — the starting point for later home-automation
 development (the Home automation project).
 
 - **Relay** (`nodejs/esp-relay/`, Node.js on a Raspberry Pi): one raw TCP
@@ -12,11 +12,16 @@ development (the Home automation project).
   a UDP discovery responder so a node can find the relay again when its
   stored address stopped answering (task #160).
 - **Frontend** (`php/espdash/`, PHP): an initial setup page that writes
-  config.php on first run, login, dashboard with the single On/Off toggle,
-  Devices page with every node's connection status + SSID + signal
-  strength, Logs, Settings (GPIO pin, reporting cadence, offline window,
-  node log level, names, plus the relay's read-only system summary),
-  Firmware upload.
+  config.php on first run, login, a dashboard with one card per REGISTERED
+  device — live status (online, WiFi SSID, signal strength) plus a toggle
+  for every leg registered to that device, with a confirmation loader that
+  spins until the NODE acknowledges the new state (task #189) —, a Devices
+  page with every node's connection status + SSID + signal strength and
+  one-click device registration/forget (a registered device is never
+  forgotten: it stays visible while offline and across relay restarts),
+  Logs, Settings (GPIO pin, reporting cadence, offline window, node log
+  level, names, per-device PIN registration — only registered legs are
+  switchable — plus the relay's read-only system summary), Firmware upload.
 - **Node** (`arduino/ESP_node/`, Arduino sketch, one source tree for every
   supported ESP board — board.h carries the few board-specific
   bits): multi-network WiFi
@@ -24,7 +29,9 @@ development (the Home automation project).
   (the WiFiMulti pattern), outbound relay connection with
   framed-JSON protocol, status reports (SSID, RSSI, heap, uptime), in-band
   remote logging with repeat suppression and a settings-driven level
-  filter, OTA self-update, settings-driven GPIO, auto relay discovery
+  filter, OTA self-update, settings-driven GPIO plus a per-leg table that
+  holds and switches every registered leg independently (task #189), auto
+  relay discovery
   (the node finds the relay again when the router gave it a new address,
   task #160), and a cable-free first
   install: a node whose first WiFi connect has never happened opens
@@ -45,7 +52,12 @@ Design decisions worth knowing (each documented in the code):
   `<deviceId>\t<apiKey>\n` auth line.
 - Commands travel **down the node's own outbound connection**; nodes that
   were offline during a toggle catch up on reconnect because the relay
-  re-sends the persisted desired state on every connect.
+  re-sends the persisted desired state on every connect. Per-device leg
+  registration (#189) rides the same idea: a registered leg's desired
+  state is persisted per device+pin, and a reconnecting node receives one
+  set_gpio per registered leg. The legacy single-leg toggle (settings pin,
+  one state for every node) still works unchanged for fleets that never
+  register legs.
 - WiFi is a LIST, not a value: the node (re)connects to the strongest
   known network and roams only when the current link degrades, so a healthy
   link is never churned. The setup wizard and the settings page gather
