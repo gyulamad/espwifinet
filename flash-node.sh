@@ -40,6 +40,19 @@
 # esptool); without it the default is used with a warning. An FQBN_ESP8266
 # you set yourself always wins and skips the detection.
 #
+# The compile and upload run the esp8266 core's recipes, which execute python
+# THROUGH the core's own "python3" tool (on Linux a 4-line stub that execs
+# `/usr/bin/env python3`) WITH -I (isolated mode) on the recipe line — and -I
+# implies -E, so PYTHONWARNINGS never reaches the interpreter parsing the
+# core's legacy source (that is why the env scope alone still left the
+# tester's elf2bin.py SyntaxWarnings on a current tree; task #173 round 3).
+# For exactly the compile and upload invocations the script therefore also
+# prepends a shim directory to PATH, so the stub's `env python3` lookup finds
+# a wrapper that re-execs the real python with -W ignore::SyntaxWarning in
+# front of the recipe's own arguments: an explicit -W option is not an
+# environment variable and survives -E/-I, the env scope stays as the second
+# layer, and every other warning class still prints.
+#
 # The upload is VERIFIED (task #174): the esp8266 core's upload wrapper prints
 # esptool's fatal error and still exits 0, so the toolchain output is scanned
 # for it. A failed write is retried (the first upload right after an erase is
@@ -120,7 +133,7 @@ if [ "$BOARD" = esp32 ]; then
   esac
 fi
 
-# ── python parse noise from the core's own tools (#173 round 2) ────────────
+# ── python parse noise from the core's own tools (#173 rounds 2-3) ──────────
 # The esp8266 core's bundled tools (elf2bin.py, the upload wrapper) and
 # esptool itself are python. python 3.12+ parses the core's legacy source
 # with a SyntaxWarning per invalid escape sequence (esp8266 core 3.1.2's
@@ -134,6 +147,17 @@ fi
 # text, not warnings-module output, so they are untouched (the v1 fix keeps
 # handling those). An inherited PYTHONWARNINGS of the caller is deliberately
 # overridden for exactly these invocations.
+#
+# Round 3: the env scope alone does NOT reach the recipes' python. The core
+# 3.1.2 runs python through its own "python3" tool at an absolute path (on
+# Linux a stub that execs `/usr/bin/env python3`), and its recipes pass -I
+# (isolated mode), which implies -E: every PYTHON* env var is dropped before
+# the interpreter parses the core's source. The compile and upload therefore
+# ALSO carry the argv shim built below (PYW_SHIM_DIR prepended to PATH): the
+# stub's `env python3` lookup finds a wrapper that re-execs the real python
+# with -W ignore::SyntaxWarning in front of the recipe's own arguments. An
+# explicit -W option rides the argv, not the environment — it survives
+# -E/-I (verified against python 3.12 with the flag in both orders).
 PYW="PYTHONWARNINGS=ignore::SyntaxWarning"
 
 # ── esptool helpers (tasks #173, #174 follow-up) ───────────────────────────────────
@@ -229,8 +253,27 @@ if [ "$ERASE" = 1 ]; then
 fi
 
 # ── compile + upload ─────────────────────────────────────────────────────
+# the argv scope for the core's recipes (#173 round 3): a shim directory whose
+# python3/python wrappers re-exec the real interpreter with -W in front of
+# whatever arguments the recipes pass. The recipes run python through the
+# core's stub `python3` tool — which execs `env python3`, a PATH lookup — so
+# a PATH shim catches them where the env scope cannot (see the PYW comment
+# above). Built for THIS run, removed on exit; a shim that cannot be written
+# only degrades the scope to the env layer, with a warning.
+PYW_SHIM_DIR="$(mktemp -d "${TMPDIR:-/tmp}/flash-node-pywshim.XXXXXX")" || die "cannot create the python warning shim directory"
+trap 'rm -rf "$PYW_SHIM_DIR"' EXIT
+make_pyw_shim() { # <interpreter-name>
+  local real
+  real="$(command -v "$1" 2>/dev/null)" || return 0
+  [ -n "$real" ] || return 0
+  printf '#!/usr/bin/env bash\nexec %q -W ignore::SyntaxWarning "$@"\n' "$real" > "$PYW_SHIM_DIR/$1" || return 1
+  chmod +x "$PYW_SHIM_DIR/$1" || return 1
+}
+make_pyw_shim python3 || say "WARNING: could not write the python3 warning shim - the compile/upload warning scope falls back to the env layer only"
+make_pyw_shim python || say "WARNING: could not write the python warning shim - the compile/upload warning scope falls back to the env layer only"
+
 say "compiling for $FQBN"
-env "$PYW" arduino-cli compile --fqbn "$FQBN" --output-dir "$BUILD_DIR" arduino/ESP_node || die "compile failed"
+env "$PYW" PATH="$PYW_SHIM_DIR:$PATH" arduino-cli compile --fqbn "$FQBN" --output-dir "$BUILD_DIR" arduino/ESP_node || die "compile failed"
 BIN="$BUILD_DIR/ESP_node.ino.bin"
 [ -f "$BIN" ] || die "the build did not produce $BIN"
 say "uploading $(wc -c < "$BIN" | tr -d ' ') bytes to $PORT"
@@ -241,7 +284,7 @@ say "uploading $(wc -c < "$BIN" | tr -d ' ') bytes to $PORT"
 # (the esp8266 core's upload wrapper swallows it).
 upload_once() {
   local rc
-  env "$PYW" arduino-cli upload --fqbn "$FQBN" -p "$PORT" --input-dir "$BUILD_DIR" arduino/ESP_node 2>&1 | tee "$UPLOAD_LOG"
+  env "$PYW" PATH="$PYW_SHIM_DIR:$PATH" arduino-cli upload --fqbn "$FQBN" -p "$PORT" --input-dir "$BUILD_DIR" arduino/ESP_node 2>&1 | tee "$UPLOAD_LOG"
   rc="${PIPESTATUS[0]}"
   [ "$rc" -eq 0 ] || return 1
   grep -Eq "$ESPTOOL_FATAL_RE" "$UPLOAD_LOG" && return 2

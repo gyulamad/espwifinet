@@ -54,6 +54,22 @@
 #   scenario 27: the mechanism itself on the REAL python of this machine —
 #                the env silences exactly the SyntaxWarning class (skips
 #                cleanly on hosts whose python does not emit it).
+#   argv scope for the core's recipes (#173 round 3): the esp8266 core 3.1.2
+#   runs python through its own stub `python3` tool (on Linux a 4-line script
+#   that execs `/usr/bin/env python3`) and its recipes pass -I, which implies
+#   -E: every PYTHON* env var is dropped, so the env scope above cannot reach
+#   the interpreter parsing the core's source. flash-node.sh therefore
+#   prepends a shim directory to PATH for the compile and upload, so the
+#   stub's `env python3` lookup finds a wrapper re-execing python with
+#   -W ignore::SyntaxWarning in front of the recipe's own args:
+#   scenario 28: the stub arduino-cli runs the recipe-shaped `python3 -I`
+#                probe on BOTH compile and upload — the probe's python must
+#                receive -W BEFORE the recipe's -I, with the env scope still
+#                riding (the pre-v3 script leaves -W out — negative control);
+#   scenario 29: the mechanism on the REAL python of this machine — an
+#                explicit -W silences the SyntaxWarning class even under -I
+#                (in both flag orders), while the env alone does not (skips
+#                cleanly on hosts whose python does not emit it).
 
 set -u
 
@@ -101,10 +117,15 @@ case "$cmd" in
     # #173 v2: record the env the script handed us, so the suite can assert
     # the scoped PYTHONWARNINGS wiring without grepping the script's source
     [ -n "${STUB_ENV:-}" ] && printf '%s\n' "${PYTHONWARNINGS:-}" >> "$STUB_ENV"
+    # #173 v3: the esp8266 core's recipe runs python through its stub tool
+    # with -I on the recipe line; emulate exactly that PATH lookup when the
+    # suite asks for the probe
+    [ -n "${STUB_PY_PROBE:-}" ] && STUB_PY_TAG=compile python3 -I "$STUB_PY_PROBE"
     mkdir -p build && : > build/ESP_node.ino.bin ;;
   upload)
     echo "upload $*" >> "$STUB_LOG"
     [ -n "${STUB_ENV:-}" ] && printf '%s\n' "${PYTHONWARNINGS:-}" >> "$STUB_ENV"
+    [ -n "${STUB_PY_PROBE:-}" ] && STUB_PY_TAG=upload python3 -I "$STUB_PY_PROBE"
     n=$(( $(cat "$STUB_COUNT" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STUB_COUNT"
     # task #174: the esp8266 core's upload.py prints the fatal and exits 0
     case "${STUB_UPLOAD:-ok}" in
@@ -139,9 +160,21 @@ chmod +x "$tmp/bin-modern/esptool"
 cp "$tmp/bin-modern/esptool" "$tmp/bin-modern/esptool.py"
 cp "$tmp/bin-modern/esptool" "$tmp/bin-py/esptool.py"
 
+# a python3 stub (task #173 round 3): the esp8266 core's own "python3" tool
+# twin — on Linux the real one is a 4-line script that execs `/usr/bin/env
+# python3`, so the recipes' interpreter is a PATH lookup. The stub logs the
+# warning env and the argv it received whenever $STUB_PY_LOG is set, so the
+# suite asserts the shim's -W landed in front of the recipe's own flags.
+cat > "$tmp/bin/python3" <<'STUB'
+#!/usr/bin/env bash
+[ -n "${STUB_PY_LOG:-}" ] && printf 'CALL=%s\nPYW=%s\nARGV=%s\n' "${STUB_PY_TAG:-?}" "${PYTHONWARNINGS:-UNSET}" "$*" >> "$STUB_PY_LOG"
+exit 0
+STUB
+chmod +x "$tmp/bin/python3"
+
 # a PATH of its own: the host's real esptool (or any other) must never leak
 # into a scenario - the suite tests the stubs, not the host toolchain
-for t in env bash sed grep awk tee wc tr head cat mktemp rm sleep dirname basename mkdir; do
+for t in env bash sed grep awk tee wc tr head cat mktemp rm sleep dirname basename mkdir chmod; do
   src="$(command -v "$t" 2>/dev/null)" && ln -sf "$src" "$tmp/sysbin/$t"
 done
 HERMETIC_BASE="$tmp/bin:$tmp/sysbin"
@@ -440,6 +473,66 @@ PYEOF
       echo "[FAIL] real python: the scoped env did NOT silence the SyntaxWarning"; printf '%s\n' "$scoped"; fail=1
     else
       echo "[PASS] real python: PYTHONWARNINGS=ignore::SyntaxWarning silences the parse-time SyntaxWarning class"
+    fi
+  else
+    echo "[PASS] real python: this host's python does not emit SyntaxWarning for legacy escapes - wiring pinned by the stub scenarios"
+  fi
+else
+  echo "[PASS] real python: python3 not available - wiring pinned by the stub scenarios"
+fi
+
+# ── scenarios 28-29: the argv scope reaches the recipes' python (#173 v3) ──
+
+# scenario 28: the stub arduino-cli runs the recipe-shaped `python3 -I <probe>`
+# on BOTH compile and upload (the esp8266 core 3.1.2 recipe shape: python
+# comes from a PATH lookup through the core's stub tool, with -I on the
+# recipe line). The python3 stub logs the env and argv it received: the
+# shim's -W must sit IN FRONT of the recipe's own -I, with the env scope
+# still riding — the whole chain, asserted on the wiring, not the source.
+cat > "$tmp/py_probe.py" <<'PYEOF'
+import re
+words = re.split('\s+', line)
+PYEOF
+STUB_PY_LOG="$tmp/py.log" STUB_PY_PROBE="$tmp/py_probe.py" \
+  run_flash unknown-tabs --port /dev/null
+rc=$?
+py_ok=1
+[ "$rc" -eq 0 ] || py_ok=0
+[ "$(sed -n 1p "$tmp/py.log" 2>/dev/null)" = "CALL=compile" ] || py_ok=0
+[ "$(sed -n 2p "$tmp/py.log" 2>/dev/null)" = "PYW=ignore::SyntaxWarning" ] || py_ok=0
+printf '%s' "$(sed -n 3p "$tmp/py.log" 2>/dev/null)" | grep -q '^ARGV=-W ignore::SyntaxWarning -I ' || py_ok=0
+[ "$(sed -n 4p "$tmp/py.log" 2>/dev/null)" = "CALL=upload" ] || py_ok=0
+[ "$(sed -n 5p "$tmp/py.log" 2>/dev/null)" = "PYW=ignore::SyntaxWarning" ] || py_ok=0
+printf '%s' "$(sed -n 6p "$tmp/py.log" 2>/dev/null)" | grep -q '^ARGV=-W ignore::SyntaxWarning -I ' || py_ok=0
+if [ "$py_ok" -eq 1 ]; then
+  echo "[PASS] the recipes' python gets -W in front of the recipe's -I on compile and upload, env scope still riding"
+else
+  echo "[FAIL] the recipes' python probe did not receive the shim's -W before -I (exit $rc); python log:"
+  cat "$tmp/py.log" 2>/dev/null; cat "$tmp/stub.log"; fail=1
+fi
+
+# scenario 29: the mechanism on the REAL python of this machine. The recipe's
+# -I drops every PYTHON* env var (its whole point), so the env scope alone
+# cannot reach the interpreter — an explicit -W argv option does, in both
+# flag orders. Skips cleanly when this host's python does not emit the class
+# (older pythons warn as DeprecationWarning, a different class the script
+# deliberately does not touch).
+if command -v python3 >/dev/null 2>&1; then
+  plain="$(python3 "$tmp/escape_demo.py" 2>&1 >/dev/null)"
+  if printf '%s' "$plain" | grep -q 'SyntaxWarning'; then
+    env_under_I="$(PYTHONWARNINGS='ignore::SyntaxWarning' python3 -I "$tmp/escape_demo.py" 2>&1 >/dev/null)"
+    argv_w_first="$(python3 -W ignore::SyntaxWarning -I "$tmp/escape_demo.py" 2>&1 >/dev/null)"
+    argv_w_last="$(python3 -I -W ignore::SyntaxWarning "$tmp/escape_demo.py" 2>&1 >/dev/null)"
+    if printf '%s' "$env_under_I" | grep -q 'SyntaxWarning'; then
+      echo "[PASS] real python: -I drops the scoped env (the recipe shape keeps the warning — the v3 argv layer is what reaches it)"
+    else
+      echo "[PASS] real python: -I no longer drops the env on this interpreter — the argv layer rides along harmlessly"
+    fi
+    if printf '%s' "$argv_w_first" | grep -q 'SyntaxWarning' \
+       || printf '%s' "$argv_w_last" | grep -q 'SyntaxWarning'; then
+      echo "[FAIL] real python: an explicit -W argv option did NOT silence the SyntaxWarning under -I"; fail=1
+    else
+      echo "[PASS] real python: -W ignore::SyntaxWarning rides the argv and silences the class under -I (both flag orders)"
     fi
   else
     echo "[PASS] real python: this host's python does not emit SyntaxWarning for legacy escapes - wiring pinned by the stub scenarios"
