@@ -148,6 +148,21 @@ else
   echo "node not found, skipping"
 fi
 
+# #190: the dashboard's live-status script (php/espdash/assets/
+# status-refresh.js) is the CSP-safe poller that rebuilds the node tables,
+# the online-count line and the power toggle from status_json.php without a
+# page reload. tests/js/test_status_refresh.js drives the REAL file against
+# a minimal DOM + fetch stub: both table modes, the PHP-mirroring formats,
+# empty fleets, relay errors, session expiry, the hidden-tab pause and the
+# textContent-only (XSS-safe) rendering contract.
+echo ""
+echo "── dashboard live status script (#190) ──"
+if command -v node >/dev/null 2>&1; then
+  node tests/js/test_status_refresh.js || fail=1
+else
+  echo "node not found, skipping"
+fi
+
 # #144: the dashboard's PHP side now has its own coverage - a syntax lint of
 # every php file plus a real e2e of setup.php's first-run write (the
 # read-only-folder failure and the success path), driven through php -S.

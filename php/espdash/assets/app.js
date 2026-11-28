@@ -131,6 +131,11 @@
     document.querySelectorAll('button.pin-toggle').forEach(wireToggle);
   }
 
+  // #190: the live-status poller (assets/status-refresh.js) re-renders the
+  // cards when the fleet changes; it calls this so the freshly rendered
+  // toggles get the same submit wiring as the server-rendered ones.
+  window.espdashWireToggles = wireAll;
+
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', wireAll);
   } else {

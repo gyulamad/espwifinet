@@ -29,6 +29,9 @@ class Layout
         echo '<meta name="viewport" content="width=device-width, initial-scale=1">' . "\n";
         echo '<title>' . e($title) . ' · ESP Wifi Network</title>' . "\n";
         echo '<link rel="stylesheet" href="assets/style.css">' . "\n";
+        // Pages that need page scripts pass their asset/ paths here (#189, #190) —
+        // still same-origin files, still CSP-clean; defer runs them after
+        // the DOM is parsed.
         foreach ($scripts as $src) {
             echo '<script src="' . e($src) . '" defer></script>' . "\n";
         }

@@ -44,6 +44,9 @@ main.wrap { padding: 1.25rem 1rem 2rem; display: flex; flex-direction: column; g
 
 .muted { color: var(--muted); }
 .small { font-size: 0.85rem; }
+/* #190: the live-status line turns red while a poll is failing so a stale
+   table never masquerades as fresh data. */
+.live-note.err { color: #b91c1c; }
 
 /* messages */
 .msg { padding: 0.6rem 0.9rem; border-radius: 0.5rem; margin: 0 0 0.75rem; }

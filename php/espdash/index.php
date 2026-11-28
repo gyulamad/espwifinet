@@ -99,7 +99,10 @@ if (!$status['ok'] || !is_array($status['body'])) {
     $statusBody = $status['body'];
 }
 
-Layout::header('Dashboard', 'dashboard', ['assets/app.js']);
+// #190: status-refresh.js joins app.js — the cards below are rebuilt from
+// status_json.php on every poll; this server-rendered markup is the
+// no-JavaScript snapshot and the initial paint.
+Layout::header('Dashboard', 'dashboard', ['assets/app.js', 'assets/status-refresh.js']);
 Layout::messages($errors, $notices);
 
 echo '<div id="flash"></div>' . "\n"; // app.js's live notes land here (the server-rendered ones are above)
@@ -125,9 +128,10 @@ foreach ($devices as $dev) {
 
 echo '<section class="card">' . "\n";
 echo '<h1>Devices</h1>' . "\n";
-echo '<p class="muted">' . $online . ' of ' . $total . ' device(s) online, ' . $registeredCount . ' registered. A device is registered on the '
+echo '<p class="muted" id="fleet-summary">' . $online . ' of ' . $total . ' device(s) online, ' . $registeredCount . ' registered. A device is registered on the '
     . '<a href="devices.php">Devices</a> page; its switchable legs are registered on the <a href="settings.php">Settings</a> page — '
     . 'a toggle turns exactly the leg it is labelled with, and it spins until the node confirms the new state.</p>' . "\n";
+echo '<p class="muted small live-note" id="status-live-note">This page refreshes itself in the background (needs JavaScript; without it, reload the page to update).</p>' . "\n";
 echo '</section>' . "\n";
 
 echo '<div class="device-grid">' . "\n";

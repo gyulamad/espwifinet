@@ -60,7 +60,10 @@ if ($res['ok'] && is_array($res['body'])) {
     $body = null;
 }
 
-Layout::header('Devices', 'devices');
+// #190: assets/status-refresh.js rebuilds the table body from
+// status_json.php on every poll; this server-rendered markup is the
+// no-JavaScript snapshot and the initial paint.
+Layout::header('Devices', 'devices', ['assets/status-refresh.js']);
 Layout::messages($errors, $notices);
 if ($body === null) {
     Layout::footer();
@@ -97,10 +100,12 @@ function fmtBytes($n)
 
 echo '<section class="card">' . "\n";
 echo '<h1>Nodes</h1>' . "\n";
+echo '<p class="muted small live-note" id="status-live-note">This table refreshes itself in the background (needs JavaScript; without it, reload the page to update).</p>' . "\n";
 echo '<p class="muted">Registered devices stay here while offline or unseen (persisted on the relay); unregistered ones show only while the relay has seen them this run. Switchable legs per device live on the <a href="settings.php">Settings</a> page.</p>' . "\n";
 echo '<div class="table-scroll"><table>' . "\n";
 echo '<thead><tr><th>Node</th><th>Status</th><th>Registered</th><th>Registered PINs</th><th>WiFi (SSID)</th><th>Signal</th><th>IP</th><th>Firmware</th><th>Uptime</th><th>Free heap</th><th>GPIO as reported</th><th>Connects</th><th>Last drop reason</th><th>Action</th></tr></thead>' . "\n";
-echo '<tbody>' . "\n";
+// #190: the id is the hook assets/status-refresh.js rebuilds on every poll.
+echo '<tbody id="devices-body">' . "\n";
 foreach ($devices as $dev) {
     $bars = max(0, min(4, (int)($dev['signalBars'] ?? 0)));
     $isRegistered = !empty($dev['registered']);
