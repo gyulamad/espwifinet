@@ -480,6 +480,11 @@ class SetupPortal {
     stop();
   }
 
+  // #160: the relay search behind the form's autofill (SetupPortalFind,
+  // built by the sketch from the current relay configuration). Optional:
+  // without it the form's /find-relay answers that no search is available.
+  void setFinder(espnet::ISetupFinder* finder) { finder_ = finder; }
+
   // serveCapMs: 0 = serve forever (factory state), else the fallback
   // window's length in ms (the sketch's SETUP_SERVE_MAX_MS).
   void start(uint32_t serveCapMs) {
@@ -487,6 +492,7 @@ class SetupPortal {
     const std::string token = csrfTokenFromRandom(espRandom(), espRandom(), espRandom(), espRandom());
     form_.reset(new SetupForm(ssid_, *store_, stored_, storedCount_, *relayStore_, relayCur_, token));
     form_->setLog(&serialLog_);  // the save's stages on the serial monitor (#152)
+    if (finder_ != nullptr) form_->setFinder(finder_);  // #160: the form's relay-discovery autofill
     net_.reset(new ArduinoSetupNet(*form_));
     SetupSessionConfig cfg;
     cfg.ssid = ssid_;
@@ -520,6 +526,7 @@ class SetupPortal {
   WifiStore* store_ = nullptr;
   RelayConfigStore* relayStore_ = nullptr;
   RelayConfig relayCur_;
+  espnet::ISetupFinder* finder_ = nullptr;   // #160: the form's relay search, wired by the sketch
   WifiStoreNet stored_[WIFI_STORE_MAX_NETS];
   int storedCount_ = 0;
   std::string ssid_;

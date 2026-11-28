@@ -394,6 +394,15 @@ void setup() {
   // setup SSID): the loop may have to open it later, see below.
   portal.begin(wifiStore, relayConfigStore);
 
+  // #160: the setup form's relay-discovery autofill. Leaving the nodeKey
+  // field with the relay address still empty has the form POST /find-relay;
+  // this finder runs the BOUNDED probe (the stored address + a broadcast,
+  // never the normal-flow subnet sweep) whenever the node holds a station
+  // connection, verifying the relay's signed answer with the key the
+  // operator typed. The host it tries first is the one this boot loaded.
+  static espnet::SetupPortalFind portalFind(relayCfg.host);
+  portal.setFinder(&portalFind);
+
   // The boot decision (setup_logic.h, desktop-tested): the setup WiFi opens
   // at boot when there is nothing to join with, no relay configuration, or
   // SETUP_MODE is armed. Credentials + relay configuration = the normal

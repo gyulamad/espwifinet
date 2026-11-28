@@ -194,13 +194,35 @@ const relayFieldset = new El('fieldset', { children: [
   new El('input', { type: 'text', name: 'r.host', maxlength: '64', value: '' }),
   new El('input', { type: 'text', name: 'r.port', maxlength: '5', value: '' }),
   new El('input', { type: 'password', class: 'pass', name: 'r.key', autocomplete: 'new-password' }),
+  // #160: the search's status line and the CSRF token the autofill POST carries
+  new El('span', { id: 'findstatus' }),
+  new El('input', { type: 'hidden', name: 'csrf', value: '0123456789abcdef0123456789abcdef' }),
 ]});
 documentEl.appendChild(wifiFieldset);
 documentEl.appendChild(relayFieldset);
 
 // ── run the real script ──────────────────────────────────────────────────
-try { new Function('document', SCRIPT)(DOCUMENT); }
+// #160: the script now also POSTs /find-relay from the nodeKey field's blur;
+// the fetch fake below is the only network it sees.
+
+let fetchMode = 'ok';                     // 'ok' | 'reject' | 'hold'
+let fetchPayload = { ok: true, host: '192.168.1.77' };
+const fetchCalls = [];
+let pendingResolve = null;
+function fakeFetch(url, opts) {
+  fetchCalls.push({ url, opts, body: (opts && opts.body) || '' });
+  if (fetchMode === 'hold') return new Promise((res) => { pendingResolve = res; });
+  if (fetchMode === 'reject') return Promise.reject(new Error('the portal died'));
+  return Promise.resolve({ ok: true, json: () => Promise.resolve(fetchPayload) });
+}
+function flush() { return new Promise((r) => setTimeout(r, 0)); }
+
+try { new Function('document', 'fetch', SCRIPT)(DOCUMENT, fakeFetch); }
 catch (e) { console.error('FAIL: the setup form script threw: ' + e.message); process.exit(1); }
+
+function blur(el) {
+  for (const fn of (el.listeners.blur || []).slice()) fn({});
+}
 
 function showButtonOf(input) {
   return input.parentNode.querySelector('.showpw');
@@ -290,10 +312,101 @@ click(showButtonOf(cloneOfClonePw));
 click(showButtonOf(relayKey));
 check(relayKey.type === 'password', 'r.key toggles back (no duplicated listeners)');
 
-// ── verdict ──────────────────────────────────────────────────────────────
-console.log('');
-if (failed) {
-  console.error('setup form script: ' + failed + ' check(s) FAILED');
-  process.exit(1);
-}
-console.log('setup form script: ALL CHECKS PASSED (Show/Hide survives the Add button, #177)');
+// ── 8. #160: the relay-discovery autofill ────────────────────────────────
+// Leaving the nodeKey field with the relay address still empty POSTs
+// /find-relay (CSRF + the typed key) and fills the address from the answer.
+const relayHostInput = relayFieldset.querySelector('input[name=r.host]');
+const relayKeyInput = relayFieldset.querySelector('input[name=r.key]');
+const findStatus = DOCUMENT.getElementById('findstatus');
+const csrfInput = relayFieldset.querySelector('input[name=csrf]');
+
+(async () => {
+  // left without typing: nothing to search with, no request, no noise
+  blur(relayKeyInput);
+  check(fetchCalls.length === 0, 'a blur on an EMPTY nodeKey field sends nothing');
+
+  // the address already typed: an EMPTY field is the only one that gets
+  // filled, so no request either
+  relayKeyInput.value = 'fleet-key-123';
+  relayHostInput.value = '192.168.1.9';
+  blur(relayKeyInput);
+  check(fetchCalls.length === 0, 'a blur with the relay address already filled sends nothing');
+
+  // the flow itself: key typed, address empty -> POST /find-relay
+  relayHostInput.value = '';
+  blur(relayKeyInput);
+  check(fetchCalls.length === 1, 'the blur with a typed key and an empty address fires the search');
+  check(fetchCalls[0].url === '/find-relay', 'the search POSTs /find-relay');
+  check(fetchCalls[0].opts && fetchCalls[0].opts.method === 'POST', 'the search is a POST');
+  check(fetchCalls[0].body.indexOf('csrf=0123456789abcdef0123456789abcdef') === 0,
+        'the search carries the CSRF token first');
+  check(fetchCalls[0].body.indexOf('r.key=fleet-key-123') !== -1,
+        'the search carries the typed nodeKey');
+  check(findStatus.textContent.indexOf('Looking for the relay') === 0,
+        'the search says it is looking');
+
+  // the relay answers: the address fills the EMPTY field, the status says so
+  await flush();
+  check(relayHostInput.value === '192.168.1.77', 'the found address fills the empty relay address field');
+  check(findStatus.textContent.indexOf('The relay answered from 192.168.1.77') === 0,
+        'the status names the address the relay answered from');
+
+  // filled again: no second request (a typed address is never overwritten)
+  blur(relayKeyInput);
+  check(fetchCalls.length === 1, 'a blur with the address now filled sends nothing (never overwritten)');
+
+  // the node is not on a network (factory): the refusal reaches the status
+  relayHostInput.value = '';
+  fetchPayload = { ok: false, error: 'The node is not joined to a WiFi network yet, so there is nothing to search on - type the relay address.' };
+  blur(relayKeyInput);
+  check(fetchCalls.length === 2, 'the retry after a fill fires a fresh search');
+  await flush();
+  check(relayHostInput.value === '', 'a refusal never fills the address');
+  check(findStatus.textContent.indexOf('The node is not joined to a WiFi network yet') === 0 &&
+        findStatus.textContent.indexOf('Type the relay address.') !== -1,
+        'the refusal says why and what to do instead');
+
+  // the portal itself failed: the fallback note, and the poller is re-armed
+  fetchMode = 'reject';
+  blur(relayKeyInput);
+  await flush();
+  check(fetchCalls.length === 3, 'a failed search was attempted');
+  check(findStatus.textContent === 'The search failed - type the relay address.',
+        'a network failure lands in the fallback note');
+  fetchMode = 'ok';
+  fetchPayload = { ok: true, host: '192.168.1.77' };
+  blur(relayKeyInput);
+  check(fetchCalls.length === 4, 'the poller re-arms after a failure');
+  await flush();
+  check(relayHostInput.value === '192.168.1.77', 'the retry fills the address again');
+
+  // one search at a time: a second blur while the first is in flight is
+  // ignored, not queued
+  relayHostInput.value = '';
+  fetchMode = 'hold';
+  blur(relayKeyInput);
+  check(fetchCalls.length === 5, 'the held search started');
+  blur(relayKeyInput);
+  check(fetchCalls.length === 5, 'a blur while the search is in flight does not fire a second request');
+  pendingResolve({ ok: true, json: () => Promise.resolve(fetchPayload) });
+  await flush();
+  check(relayHostInput.value === '192.168.1.77', 'the held search still fills the address when it lands');
+  fetchMode = 'ok';
+
+  // hostile payload: the value lands verbatim through .value (no markup
+  // building anywhere in the autofill path)
+  relayHostInput.value = '';
+  fetchPayload = { ok: true, host: '<img src=x onerror=alert(1)>' };
+  blur(relayKeyInput);
+  await flush();
+  check(relayHostInput.value === '<img src=x onerror=alert(1)>',
+        'a hostile "host" travels through .value as text, never as markup');
+
+  // ── verdict ──────────────────────────────────────────────────────────────
+  console.log('');
+  if (failed) {
+    console.error('setup form script: ' + failed + ' check(s) FAILED');
+    process.exit(1);
+  }
+  console.log('setup form script: ALL CHECKS PASSED (Show/Hide survives the Add button, #177; relay autofill, #160)');
+})().catch((e) => { console.error('FAIL - the async harness threw: ' + e.stack); process.exit(1); });

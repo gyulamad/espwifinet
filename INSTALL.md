@@ -349,10 +349,19 @@ How the first install goes:
    may sit on. Every password box has a **Show** button next to it (task
    #171): tap it to see what you typed while proofreading — tap again to
    hide.
-4. Fill the **Relay** section: the Pi's IP or hostname, the port (blank
-   means 7777), and the relay's `nodeKey`. The key box has the same
+4. Fill the **Relay** section: the nodeKey comes FIRST (so you can use the
+   autofill), then the Pi's IP or hostname, then the port (blank
+   means 7777). The key box has the same
    **Show** button — the nodeKey is a long hash nobody can proofread blind.
-   The node cannot do its job without them, so the save refuses to store
+   Type the nodeKey and click out of the box: while the relay address field
+   is still empty, the node looks for the relay on the network (a short UDP
+   discovery probe — the same mechanism the background search uses) and
+   fills the address in for you. The search only works while the node is
+   joined to a WiFi network — a node in maintenance setup is; a factory
+   node is not on any network yet and says so, so type the address there.
+   The key is used only to verify the relay's signed answer; it is never
+   sent in the probe. The node cannot do its job without the relay
+   fields, so the save refuses to store
    half a configuration: the WiFi list and the relay settings are written
    together or not at all. The key is never shown back — a blank field
    keeps the stored one.

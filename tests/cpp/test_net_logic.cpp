@@ -1691,6 +1691,122 @@ static void testFlashRegionsSurviveRestart() {
   EEPROM = EEPROMClass();  // leave the global flash blank for the tests after this one
 }
 
+// ── task #160 (2026-11-28): the setup form's relay-discovery autofill ────
+// POST /find-relay: the form's nodeKey blur, when the relay address field is
+// still empty, lands here with the CSRF token and the typed key; the node
+// probes (a fake ISetupFinder here) and answers JSON. The form ALSO gained
+// the field reorder (nodeKey first) and the CSP's connect-src 'self'.
+
+class FakeSetupFinder : public espnet::ISetupFinder {
+ public:
+  std::string seenKey;
+  bool wired = true;
+  espnet::SetupFindResult next;
+  espnet::SetupFindResult find(const std::string& key) override {
+    seenKey = key;
+    return wired ? next : espnet::SetupFindResult();
+  }
+};
+
+static void testSetupFindRelay() {
+  RamStoreBackend backend;
+  espnet::WifiStore store;
+  store.begin(&backend);
+  RamStoreBackend rbe_find; espnet::RelayConfigStore rs_find; rs_find.begin(&rbe_find);
+  espnet::SetupForm form("espnode-setup-f1nd", store, nullptr, 0, rs_find, espnet::RelayConfig(), kToken);
+  FakeSetupFinder finder;
+  VecSetupLog log;
+  form.setLog(&log);
+
+  // the page: the nodeKey field now sits at the TOP of the relay section
+  // (before the address input), with the hint that explains the autofill
+  espnet::HttpReply page = form.handle("GET", "/", "");
+  assert(page.status == 200);
+  const size_t keyPos = page.body.find("name=\"r.key\"");
+  const size_t hostPos = page.body.find("name=\"r.host\"");
+  assert(keyPos != std::string::npos && hostPos != std::string::npos && keyPos < hostPos);
+  assert(page.body.find("id=\"findstatus\"") != std::string::npos);
+  assert(page.body.find("Type the node key first") != std::string::npos);
+  assert(page.body.find("name=\"r.port\"") != std::string::npos);
+  bool hostAfterStatus = page.body.find("id=\"findstatus\"") < page.body.find("name=\"r.port\"");
+  assert(hostAfterStatus);   // the search narrates between the address and the port
+  // the CSP gained connect-src 'self' — default-src 'none' alone would block
+  // the form's one same-origin fetch
+  bool hasConnectSrc = false;
+  for (size_t i = 0; i < page.headers.size(); ++i) {
+    if (page.headers[i].first == "Content-Security-Policy" &&
+        page.headers[i].second.find("connect-src 'self'") != std::string::npos) hasConnectSrc = true;
+  }
+  assert(hasConnectSrc);
+
+  // GET is refused; POST is guarded like every other portal POST
+  assert(form.handle("GET", "/find-relay", "").status == 405);
+  assert(form.handle("POST", "/find-relay", "r.key=k").status == 403);                       // no token
+  assert(form.handle("POST", "/find-relay", "csrf=short&r.key=k").status == 403);            // short token
+  assert(form.handle("POST", "/find-relay", "csrf=fedcba9876543210fedcba9876543210&r.key=k").status == 403); // wrong
+
+  // an empty nodeKey field has nothing to search with — and the answer says
+  // so in the operator's words
+  espnet::HttpReply r = form.handle("POST", "/find-relay", std::string("csrf=") + kToken + "&r.key=");
+  assert(r.status == 200 && r.contentType == "application/json; charset=utf-8");
+  assert(r.body.find("\"ok\":false") != std::string::npos);
+  assert(r.body.find("Type the node key first") != std::string::npos);
+  bool jsonHeaders = false;
+  for (size_t i = 0; i < r.headers.size(); ++i) {
+    if (r.headers[i].first == "Cache-Control" && r.headers[i].second == "no-store") jsonHeaders = true;
+  }
+  assert(jsonHeaders);
+
+  // no finder wired (a build without the discovery): a clear JSON refusal,
+  // not a 500
+  r = form.handle("POST", "/find-relay", std::string("csrf=") + kToken + "&r.key=some-fleet-key");
+  assert(r.status == 200);
+  assert(r.body.find("\"ok\":false") != std::string::npos);
+  assert(r.body.find("no relay search available") != std::string::npos);
+  assert(log.lines.back().find("some-fleet-key") == std::string::npos); // the key is never narrated
+
+  // the found path: the finder gets the typed key, the answer carries the
+  // address, and the narration names the outcome without any secret
+  form.setFinder(&finder);
+  finder.next.ok = true;
+  finder.next.host = "192.168.1.77";
+  r = form.handle("POST", "/find-relay", std::string("csrf=") + kToken + "&r.key=some-fleet-key");
+  assert(r.status == 200);
+  assert(finder.seenKey == "some-fleet-key");
+  assert(r.body.find("{\"ok\":true,\"host\":\"192.168.1.77\"}") != std::string::npos);
+  assert(log.has("find-relay: probe started"));
+  assert(log.has("find-relay: a relay answered from 192.168.1.77"));
+  assert(log.lines.back().find("some-fleet-key") == std::string::npos);
+
+  // the not-found path: the finder's reason reaches the form's status line
+  finder.next.ok = false;
+  finder.next.host.clear();
+  finder.next.error = "No relay answered on this network (it is off, or UDP discovery is blocked on it).";
+  r = form.handle("POST", "/find-relay", std::string("csrf=") + kToken + "&r.key=some-fleet-key");
+  assert(r.status == 200);
+  assert(r.body.find("\"ok\":false") != std::string::npos);
+  assert(r.body.find("No relay answered on this network") != std::string::npos);
+  assert(log.has("find-relay: no relay answered"));
+
+  // a hostile error string arrives JSON-escaped (the contract holds whatever
+  // the finder says)
+  finder.next.error = "weird \"quote\" and \\ backslash";
+  r = form.handle("POST", "/find-relay", std::string("csrf=") + kToken + "&r.key=some-fleet-key");
+  assert(r.body.find("weird \\\"quote\\\" and \\\\ backslash") != std::string::npos);
+
+  // after a save the whole portal is done: the probe is refused like /save
+  RamStoreBackend be_save2;
+  espnet::WifiStore store2;
+  store2.begin(&be_save2);
+  RamStoreBackend rbe2; espnet::RelayConfigStore rs2; rs2.begin(&rbe2);
+  espnet::SetupForm form2("espnode-setup-f2nd", store2, nullptr, 0, rs2, espnet::RelayConfig(), kToken);
+  assert(form2.handle("POST", "/save", saveBody("w.ssid.1=Home&w.pass.1=abcdefgh")).status == 200);
+  assert(form2.saved());
+  assert(form2.handle("POST", "/find-relay", std::string("csrf=") + kToken + "&r.key=k").status == 409);
+
+  printf("PASS setup find-relay endpoint (autofill, reorder, CSP connect-src, no secret narrated)\n");
+}
+
 int main() {
   assertBoardSelection();
 
@@ -1722,6 +1838,7 @@ int main() {
   printf("PASS setup decisions\n");
   testSetupForm();
   printf("PASS setup form\n");
+  testSetupFindRelay();
   testRegionScratchAndFullSave();
   printf("PASS region scratch + full 30-network save\n");
   testSetupSaveNarration();

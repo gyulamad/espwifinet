@@ -669,6 +669,76 @@ static void testThePortAndTimingsComeFromTheConstructor() {
   printf("PASS the port and timings come from the constructor\n");
 }
 
+// ── locateNearby: the setup portal's bounded probe (#160, 2026-11-28) ────
+// The form autofill calls it; the whole point is that it stays portal-safe:
+// the stored address + the broadcast, ~1.5 s worst case, and NEVER the /24
+// sweep that would freeze the operator's session (and that could only ever
+// hit the soft-AP's own 192.168.4.x in setup mode anyway).
+
+static void testNearbyFindsItWhereItWas() {
+  FakeNet net;
+  net.relays["192.168.1.9"] = KEY;
+  Located l = RelayLocator(net).locateNearby("192.168.1.9", KEY);
+  assert(l.ok && l.ip == "192.168.1.9" && l.atConfigured);
+  assert(net.sentTo.size() == 1);   // one probe, no broadcast, nothing else
+  printf("PASS nearby: found at the stored address with one probe\n");
+}
+
+static void testNearbyFindsAMovedRelayByBroadcast() {
+  FakeNet net;
+  net.relays["192.168.1.77"] = KEY;   // the stored 192.168.1.9 is stale
+  Located l = RelayLocator(net).locateNearby("192.168.1.9", KEY);
+  assert(l.ok && l.ip == "192.168.1.77" && !l.atConfigured);
+  assert(net.countTo("255.255.255.255") == 1);
+  printf("PASS nearby: a moved relay is found by the broadcast\n");
+}
+
+static void testNearbyNeverSweeps() {
+  FakeNet net;
+  // a resolvable stored address and NO relay anywhere: the FULL locate()
+  // would now sweep ~253 addresses of the /24 before giving up; the bounded
+  // variant must stop after the two unicast tries and the two broadcasts.
+  net.relays["192.168.2.99"] = KEY;   // on ANOTHER subnet: unicast/broadcast never reach it
+  net.broadcastReaches = false;       // (and the broadcast answer path is off)
+  uint32_t start = net.now;
+  Located l = RelayLocator(net).locateNearby("192.168.1.9", KEY);
+  assert(!l.ok);
+  assert(net.sentTo.size() == 2 + 2);   // UNICAST_TRIES + BROADCAST_TRIES, nothing else
+  bool swept = false;
+  for (size_t i = 0; i < net.sentTo.size(); ++i) {
+    if (net.sentTo[i] != "192.168.1.9" && net.sentTo[i] != "255.255.255.255") swept = true;
+  }
+  assert(!swept);
+  // the wait budget: 2 x UNICAST_WAIT_MS + 2 x BROADCAST_WAIT_MS = 1500 ms,
+  // the portal-safe bound the setup request handler promises
+  assert(net.now - start == 1500);
+  printf("PASS nearby: no subnet sweep, worst case stays at the 1.5 s budget\n");
+}
+
+static void testNearbyWithoutStoredHostIsBroadcastOnly() {
+  FakeNet net;
+  // a factory setup: no stored relay host at all — step 1 has nothing to
+  // probe, the broadcast is the whole search (2 sends when nobody answers)
+  Located l = RelayLocator(net).locateNearby("", KEY);
+  assert(!l.ok);
+  assert(net.sentTo.size() == 2);
+  assert(net.sentTo[0] == "255.255.255.255" && net.sentTo[1] == "255.255.255.255");
+  // and when a relay IS on the network, the broadcast finds it
+  net.sentTo.clear();
+  net.relays["192.168.1.50"] = KEY;
+  l = RelayLocator(net).locateNearby("", KEY);
+  assert(l.ok && l.ip == "192.168.1.50" && !l.atConfigured);
+  printf("PASS nearby: no stored host means broadcast-only, and it finds the relay\n");
+}
+
+static void testNearbyEmptyKeySendsNothing() {
+  FakeNet net;
+  net.relays["192.168.1.9"] = KEY;
+  Located l = RelayLocator(net).locateNearby("192.168.1.9", "");
+  assert(!l.ok && net.sentTo.empty());   // an empty key can never verify an answer
+  printf("PASS nearby: an empty key sends nothing (same rule as locate)\n");
+}
+
 int main() {
   testSha256KnownAnswers();
   testSha256PaddingEdges();
@@ -706,6 +776,11 @@ int main() {
   testNobodyAnsweringIsLoggedTheFirstTimeThenRarely();
   testAnAddressThatCannotBeSavedDoesNotRestartTheBoard();
   testThePortAndTimingsComeFromTheConstructor();
+  testNearbyFindsItWhereItWas();
+  testNearbyFindsAMovedRelayByBroadcast();
+  testNearbyNeverSweeps();
+  testNearbyWithoutStoredHostIsBroadcastOnly();
+  testNearbyEmptyKeySendsNothing();
   printf("tests/cpp/test_relay_find: all passed\n");
   return 0;
 }

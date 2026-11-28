@@ -296,6 +296,43 @@ class RelayLocator {
     return r;
   }
 
+  // The bounded variant the setup portal's form autofill uses (#160, the
+  // 2026-11-28 request): steps 1 and 2 ONLY — the stored address (when it is
+  // given) and the broadcast. The 4-second /24 sweep (step 3) is left out on
+  // purpose, for two reasons: the portal serves the page from the same CPU,
+  // so a sweep would freeze the operator's session for seconds; and in setup
+  // mode the node's own address is the soft-AP's (192.168.4.x), a subnet no
+  // relay lives in, so a sweep could only burn time. Worst case is two
+  // unicast waits and two broadcast waits (~1.5 s), all of it inside
+  // receive()'s yielding waits and pauseMs()'s delay(). Everything else —
+  // the probe bytes, the nonce, the HMAC check — is exactly locate()'s.
+  Located locateNearby(const std::string& host, const std::string& key) {
+    Located r;
+    if (key.empty()) return r;
+    std::string nonce = env_.newNonce();
+    if (!isNonce(nonce)) return r;
+    std::string probe = buildProbe(nonce);
+    std::string from;
+
+    std::string configured;
+    bool haveConfigured = env_.resolve(host, configured);
+
+    // 1. where it was
+    if (haveConfigured) {
+      for (int i = 0; i < UNICAST_TRIES; ++i) {
+        env_.send(configured, probe);
+        if (await(nonce, key, UNICAST_WAIT_MS, from)) return found(from, configured);
+      }
+    }
+
+    // 2. anywhere on this Wi-Fi network
+    for (int i = 0; i < BROADCAST_TRIES; ++i) {
+      env_.send("255.255.255.255", probe);
+      if (await(nonce, key, BROADCAST_WAIT_MS, from)) return found(from, configured);
+    }
+    return r;
+  }
+
   enum {
     UNICAST_TRIES = 2,
     UNICAST_WAIT_MS = 400,

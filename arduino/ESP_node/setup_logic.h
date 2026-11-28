@@ -218,6 +218,28 @@ inline std::string htmlEscape(const std::string& s) {
   return out;
 }
 
+// JSON string escaping, for the /find-relay answer body (#160): the only
+// dynamic value in it is the relay address the node itself received, but the
+// escaping is still done properly so the JSON contract holds whatever the
+// bytes are. Control bytes become spaces, same rule as htmlEscape.
+inline std::string jsonEscape(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (size_t i = 0; i < s.size(); ++i) {
+    char c = s[i];
+    switch (c) {
+      case '"':  out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n";  break;
+      case '\r': out += "\\r";  break;
+      case '\t': out += "\\t";  break;
+      default:
+        out += (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) == 0x7f) ? ' ' : c;
+    }
+  }
+  return out;
+}
+
 // Same result whatever the first difference is, so response timing says
 // nothing about how many leading characters of the token were right.
 inline bool constantTimeEquals(const std::string& a, const std::string& b) {
@@ -267,8 +289,11 @@ inline void addSecurityHeaders(HttpReply& r, bool html) {
     // No inline script and no third-party anything; the one inline
     // stylesheet plus the one same-origin script (/setup.js, the form's
     // Add/Remove rows helper) are all that is allowed to run.
+    // #160: connect-src 'self' — the form's relay-discovery autofill POSTs
+    // to /find-relay on the node itself; without it the default-src 'none'
+    // would also block that one same-origin fetch.
     r.headers.push_back(std::make_pair("Content-Security-Policy",
-        "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"));
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"));
     r.headers.push_back(std::make_pair("X-Frame-Options", "DENY"));
   }
 }
@@ -380,6 +405,47 @@ inline const char* setupFormJavaScript() {
     renumber();
   });
   renumber();
+  // #160: relay discovery autofill - leaving the nodeKey field with the
+  // relay address still empty asks the node to find the relay and fill the
+  // address in. The POST carries the CSRF token and the typed key; the node
+  // uses the key ONLY to verify the relay's signed UDP answer (it is never
+  // logged), and an answer fills an EMPTY address field, never overwrites a
+  // typed one. A factory node is on no network yet and answers with exactly
+  // that hint, which is shown here.
+  var relayKey = document.querySelector('input[name=r.key]');
+  var relayHost = document.querySelector('input[name=r.host]');
+  var findStatus = document.getElementById('findstatus');
+  var csrfInput = document.querySelector('input[name=csrf]');
+  var finding = false;
+  function sayFinding(text) { if (findStatus) findStatus.textContent = text; }
+  if (relayKey && relayHost) {
+    relayKey.addEventListener('blur', function () {
+      if (finding) return;                       // one search at a time
+      if (relayHost.value !== '') return;        // only an EMPTY address field gets filled
+      var key = relayKey.value;
+      if (!key) return;                          // left without typing: nothing to search with
+      if (typeof fetch !== 'function') return;   // no fetch: type the address, as before
+      finding = true;
+      sayFinding('Looking for the relay ... (a few seconds, then the address fills in or this says why not)');
+      fetch('/find-relay', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'csrf=' + encodeURIComponent(csrfInput && csrfInput.value ? csrfInput.value : '') +
+              '&r.key=' + encodeURIComponent(key)
+      }).then(function (res) { return res.json(); }).then(function (data) {
+        finding = false;
+        if (data && data.ok && data.host) {
+          relayHost.value = data.host;
+          sayFinding('The relay answered from ' + data.host + ' - filled in; check it, then save.');
+        } else {
+          sayFinding(((data && data.error) ? data.error : 'No relay answered.') + ' Type the relay address.');
+        }
+      }).catch(function () {
+        finding = false;
+        sayFinding('The search failed - type the relay address.');
+      });
+    });
+  }
 })();)js";
 }
 
@@ -652,19 +718,30 @@ inline std::string renderForm(const std::string& title, const WifiStoreNet* stor
   // is part of the same all-or-nothing save. The key is never echoed; a
   // blank field keeps the stored one. The host/port come back typed after
   // a rejected save, like the WiFi names do.
+  // #160 (2026-11-28): the nodeKey field comes FIRST — the operator types
+  // it and, when they leave it with the relay address still empty, the form
+  // asks the node to find the relay and fill the address in (the search
+  // verifies the relay's signed answer with exactly that key). A factory
+  // node is not on any WiFi network yet and says so instead of guessing.
   h += "<fieldset><legend>Relay (the Pi this node reports to)</legend>";
+  h += "<p class=\"note\">Type the node key first and click out of the box: while the relay address is still "
+       "empty, the node then looks for the relay on the network and fills the address in by itself. The search "
+       "needs the node to be joined to a WiFi network (a node in maintenance setup can; a factory node is not "
+       "on any network yet, so type the address there).</p>";
   const std::string hostShown = relayHostBack.empty() ? relayPrefill.host : relayHostBack;
   const std::string portShown = relayPortBack.empty()
       ? (relayPrefill.port == 7777 ? std::string() : std::to_string(static_cast<long long>(relayPrefill.port)))
       : relayPortBack;
-  h += "<input type=\"text\" name=\"r.host\" maxlength=\"64\" value=\"" + htmlEscape(hostShown) +
+  // #171: class="pass" so the browser script attaches a Show/Hide button
+  // here too — the nodeKey is a long hash nobody can proofread blind.
+  h += "<input type=\"password\" class=\"pass\" name=\"r.key\" autocomplete=\"new-password\" placeholder=\"" +
+       std::string(relayHasKey ? "key set - blank keeps it" : "the relay's nodeKey") + "\">"
+       "<input type=\"text\" name=\"r.host\" maxlength=\"64\" value=\"" + htmlEscape(hostShown) +
        "\" placeholder=\"relay IP or hostname\" autocapitalize=\"off\" autocomplete=\"off\" spellcheck=\"false\">"
+       // #160: the search narrates itself here (looking / found / not found).
+       "<span id=\"findstatus\" class=\"note\"></span>"
        "<input type=\"text\" name=\"r.port\" maxlength=\"5\" inputmode=\"numeric\" value=\"" + htmlEscape(portShown) +
-       "\" placeholder=\"port (7777 if left blank)\">"
-       // #171: class="pass" so the browser script attaches a Show/Hide button
-       // here too — the nodeKey is a long hash nobody can proofread blind.
-       "<input type=\"password\" class=\"pass\" name=\"r.key\" autocomplete=\"new-password\" placeholder=\"" +
-       std::string(relayHasKey ? "key set - blank keeps it" : "the relay's nodeKey") + "\">";
+       "\" placeholder=\"port (7777 if left blank)\">";
   h += "</fieldset>";
   h += "<button type=\"submit\">Save and restart</button></form>";
   h += "<script src=\"/setup.js\"></script>";
@@ -680,6 +757,32 @@ inline std::string renderForm(const std::string& title, const WifiStoreNet* stor
 struct ISetupLog {
   virtual ~ISetupLog() {}
   virtual void line(const std::string& text) = 0;
+};
+
+// ── The relay-discovery autofill (#160, the 2026-11-28 request) ──────────
+// The setup form's nodeKey field, left (blur) with the relay address field
+// still empty, asks the node to look for the relay and fill the address in.
+// The probe runs on the BOARD: the typed key is posted to /find-relay (the
+// same local, key-carrying channel the /save post already is) and is used
+// ONLY to verify the relay's signed UDP answer — it is never logged and
+// never echoed back. The search itself is the bounded locateNearby()
+// variant (the stored address + a broadcast, ~1.5 s worst case), never the
+// 4-second subnet sweep: the portal shares the CPU with the search, and in
+// setup mode the node's own subnet is the soft-AP's, where no relay lives.
+struct SetupFindResult {
+  bool ok;              // a relay answered
+  std::string host;     // where it answered from (a dotted quad)
+  std::string error;    // when ok is false: why, in the operator's words
+  SetupFindResult() : ok(false) {}
+};
+
+class ISetupFinder {
+ public:
+  virtual ~ISetupFinder() {}
+  // `key` is what the operator typed into the nodeKey field. Implementations
+  // must not block for more than the bounded probe (~1.5 s) and must not log
+  // or store the key.
+  virtual SetupFindResult find(const std::string& key) = 0;
 };
 
 class SetupForm {
@@ -707,6 +810,11 @@ class SetupForm {
     if (isCaptivePortalProbe(path)) return method == "GET" ? redirectToForm() : notAllowed("GET");
     if (path == "/") return method == "GET" ? formPage() : notAllowed("GET");
     if (path == "/save") return method == "POST" ? save(body) : notAllowed("POST");
+    // #160: the relay-discovery autofill — the form's script POSTs the typed
+    // nodeKey (and the CSRF token) here and fills the relay address in from
+    // the answer. A POST, because it carries a credential; no state change,
+    // so it is safe to repeat.
+    if (path == "/find-relay") return method == "POST" ? findRelay(body) : notAllowed("POST");
     return textReply(404, "Not found");
   }
 
@@ -714,6 +822,10 @@ class SetupForm {
 
   // Optional narration of the save path (#152); nullptr = silent (the default).
   void setLog(ISetupLog* log) { log_ = log; }
+
+  // Optional relay finder for /find-relay (#160); nullptr = the endpoint
+  // answers that no search is available (the page's hint still stands).
+  void setFinder(ISetupFinder* finder) { finder_ = finder; }
 
  private:
   void say(const std::string& text) {
@@ -827,6 +939,53 @@ class SetupForm {
     return restartingPage("Saved - the node will join your WiFi and report to your relay");
   }
 
+  // #160: POST /find-relay — the form's relay-discovery autofill. The body
+  // is the same shape as a save's (csrf + r.key); the answer is JSON the
+  // script reads: {"ok":true,"host":"a.b.c.d"} or {"ok":false,"error":"..."}.
+  // The guards are /save's own (saved/size/csrf, via acceptPost), the key is
+  // used for nothing but the probe's HMAC check, and the narration (#152
+  // discipline) carries outcomes and addresses only — never the key.
+  HttpReply findRelay(const std::string& body) {
+    std::vector<FormField> fields;
+    HttpReply fail;
+    if (!acceptPost(body, fields, fail)) return fail;
+
+    const std::string* key = findField(fields, "r.key");
+    if (key == nullptr || key->empty()) {
+      say("find-relay: refused - the nodeKey field is empty");
+      return jsonReply(200, "{\"ok\":false,\"error\":\"Type the node key first: the search verifies the "
+                            "relay's signed answer with it, so an empty field has nothing to search with.\"}");
+    }
+    if (key->size() > 256) {
+      say("find-relay: refused - the nodeKey field is too long (256 cap)");
+      return jsonReply(200, "{\"ok\":false,\"error\":\"That nodeKey is too long to be one.\"}");
+    }
+    if (finder_ == nullptr) {
+      say("find-relay: unavailable - no relay search is wired on this node");
+      return jsonReply(200, "{\"ok\":false,\"error\":\"This node has no relay search available right now - "
+                            "type the relay address.\"}");
+    }
+    say("find-relay: probe started (the stored relay address + a broadcast)");
+    SetupFindResult r = finder_->find(*key);
+    if (r.ok) {
+      say("find-relay: a relay answered from " + r.host);
+      return jsonReply(200, std::string("{\"ok\":true,\"host\":\"") + jsonEscape(r.host) + "\"}");
+    }
+    say("find-relay: no relay answered");
+    return jsonReply(200, std::string("{\"ok\":false,\"error\":\"") + jsonEscape(r.error.empty()
+                            ? std::string("No relay answered on this network - type the relay address.")
+                            : r.error) + "\"}");
+  }
+
+  // The JSON answer shape for /find-relay (application/json, no-store like
+  // every portal reply).
+  HttpReply jsonReply(int status, const std::string& body) {
+    HttpReply r = textReply(status, "");
+    r.contentType = "application/json; charset=utf-8";
+    r.body = body + "\n";
+    return r;
+  }
+
   std::string title_;
   WifiStore& store_;
   RelayConfigStore& relayStore_;
@@ -836,6 +995,7 @@ class SetupForm {
   std::string token_;
   bool saved_;
   ISetupLog* log_ = nullptr;
+  ISetupFinder* finder_ = nullptr;   // #160: /find-relay's probe; nullptr = unavailable
 };
 
 // ── The setup session ───────────────────────────────────────────────────

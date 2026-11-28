@@ -13,6 +13,8 @@
 //     if (find.tick(relayCfg.host.c_str(), relayCfg.key.c_str(), relayDown)) { /* host was changed */ ESP.restart(); }
 // `relayDown`: the node's connection to the relay is down (the sketch decides when). While the relay
 // works at the stored address none of this runs, so a healthy system never sends a discovery packet.
+// The ONE exception is SetupPortalFind below (#160): the setup portal's form autofill runs the
+// BOUNDED probe (no sweep) on request, which is portal-safe by construction.
 //
 // The port and the search timings are build-time knobs (ESPNET_DISCOVERY_PORT and the ESPNET_FIND_*
 // seconds, overridable with -D flags like every other build default in the sketch — there is no
@@ -33,6 +35,7 @@
 #include <string>
 
 #include "relay_find_logic.h"
+#include "setup_logic.h"   // espnet::ISetupFinder / SetupFindResult — the setup portal's /find-relay contract (#160)
 #include "wifi_store.h"
 
 // Where this reports to. The sketch maps these to its remote log (so the relay's log file shows
@@ -188,3 +191,56 @@ class RelayFind {
   StoredRelayHost address_;
   espnet_relayfind::RelayFinder finder_;
 };
+
+// ── The setup portal's relay search (#160, the 2026-11-28 request) ───────
+// The OTHER half of the discovery feature: while the setup portal is up, the
+// form's nodeKey field can ask the node to find the relay and fill the
+// address in. This is the espnet::ISetupFinder the SetupForm calls from
+// POST /find-relay. It runs the BOUNDED probe (relay_find_logic.h's
+// locateNearby: the stored address + a broadcast, ~1.5 s worst case, every
+// wait a yielding delay) — never the 4-second subnet sweep, which stays
+// normal-flow-only for exactly the reason the header comment above gives
+// (it would kill the phone's session). The typed key verifies the relay's
+// signed answer and is used for nothing else.
+//
+// One deliberate narrowing: the stored relay host is probed first ONLY when
+// it is an IPv4 literal. resolve() on a NAME goes through WiFi.hostByName,
+// which can block for seconds on the offline DNS a setup network has —
+// unacceptable inside a portal request. A stored name just skips step 1;
+// the broadcast (step 2) still runs, and the normal-flow RelayFind keeps
+// handling the name case where blocking is fine.
+namespace espnet {
+class SetupPortalFind : public ISetupFinder {
+ public:
+  explicit SetupPortalFind(const std::string& currentHost, int port = ESPNET_DISCOVERY_PORT)
+      : host_(currentHost), env_(port), locator_(env_) {}
+
+  espnet::SetupFindResult find(const std::string& key) override {
+    espnet::SetupFindResult r;
+    // The soft-AP's network is the only one a factory node is on; without a
+    // station connection there is no network to search, and saying so beats
+    // a 1.5 s wait for an answer nobody can give.
+    if (WiFi.status() != WL_CONNECTED) {
+      r.error = "The node is not joined to a WiFi network yet (a factory node is not on any network), "
+                "so there is nothing to search on - type the relay address.";
+      return r;
+    }
+    uint8_t literal[4];
+    const std::string& target = espnet_relayfind::parseIpv4(host_, literal) ? host_ : std::string();
+    espnet_relayfind::Located l = locator_.locateNearby(target, key);
+    env_.close();   // sockets are few on an ESP board; the search is done
+    if (l.ok) {
+      r.ok = true;
+      r.host = l.ip;
+    } else {
+      r.error = "No relay answered on this network (it is off, or UDP discovery is blocked on it).";
+    }
+    return r;
+  }
+
+ private:
+  std::string host_;
+  WifiFindEnv env_;
+  espnet_relayfind::RelayLocator locator_;
+};
+}  // namespace espnet
