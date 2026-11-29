@@ -8,6 +8,8 @@
 #   5. discovery logic + glue tests (#160, same two-board build)
 #   6. firmware stack budget (frame sizes, tests/stack_budget.sh, g++)
 #   7. flash-node.sh port detection (#165: stub arduino-cli, unknown-board tables)
+#   8. ota-deploy.sh version baking + publish/wait (#160: the deployed image
+#      must carry the published version, or every node OTA-flash-loops)
 #
 # Usage: ./run_tests.sh   (installs the relay's npm dependencies if missing)
 set -u
@@ -107,6 +109,19 @@ done
 echo ""
 echo "── flash-node.sh port detection, erase names, verified upload (#165, #173, #174) ──"
 bash tests/shell/test_flash_node.sh || fail=1
+
+# #160 (v4): the OTA boot loop — the node's OTA check compares the relay's
+# served version against the image's OWN FW_VERSION, so an image compiled
+# without the published version (-DFW_VERSION) never matches it and every
+# node behind a relay with a staged release re-flashes + restarts about once
+# a minute, forever (the 2026-11-29 "node keeps rebooting" report).
+# tests/shell/test_ota_deploy.sh drives the real script with stub
+# arduino-cli/curl/git and pins the baked version on both the compile argv
+# and the publish URL, the dev-build suffix, the --wait verdicts, the
+# version-charset refusal and the local 0xE9 magic gate.
+echo ""
+echo "── ota-deploy.sh version baking + publish/wait (#160) ──"
+bash tests/shell/test_ota_deploy.sh || fail=1
 
 # #171: the setup form's browser script (Show/Hide toggles, row add/remove)
 # is embedded in setup_logic.h as a raw string and served as /setup.js — a

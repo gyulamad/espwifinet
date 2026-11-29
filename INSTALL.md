@@ -256,7 +256,12 @@ Both commands handle the board's flash layout themselves (a bare
 and partition table have to land too), which is why uploads should go
 through the IDE or arduino-cli. The compiled image is the same one the
 dashboard serves for OTA (section 5), so what you flash by cable and what
-the fleet pulls over the air stay identical.
+the fleet pulls over the air stay identical — including the version: the
+script bakes this tree's `git describe` into the image (`-DFW_VERSION`,
+task #160), so a cable-flashed node and an OTA image of one tree report the
+same version and the node never OTA-re-flashes identical code. (The manual
+`arduino-cli` commands above leave the sketch's fallback version in place;
+such a node takes a staged release exactly once.)
 
 **Start a node over (erase the flash):** the flash store survives ordinary
 reflashes BY DESIGN — that is what keeps a working node working across
@@ -423,14 +428,30 @@ relay's firmware API and (with `--wait`) reports every node's version until
 the online fleet runs the release. The section below is what it does, by
 hand.
 
+**The published version rides inside the image (task #160).** A node checks
+the relay about once a minute and compares the SERVED version against what
+its own image reports (`FW_VERSION`). The deploy script therefore compiles
+with `-DFW_VERSION="<version>"`, so an image reports exactly the version it
+was deployed under: every node takes each published release exactly once and
+then stops. An image compiled WITHOUT that flag always reports the sketch's
+inline fallback (`2.0.0`), never matches, and every node behind the relay
+re-flashes + restarts about once a minute, forever — the node never comes
+online, and each cycle overwrites whatever newer firmware it ran with the
+staged image. If your fleet shows that loop (a node "keeps rebooting" since
+an update), publish any image with the current `ota-deploy.sh` — every
+looping node takes it in one cycle and stays.
+
 OTA replaces the sketch a node is ALREADY running, so it never serves as
 the first install: flash a node's first image over a cable (section 3,
 including the arduino-cli upload commands), and let this section take over
 from the first release on.
 
-1. Export/compile the sketch as a binary, e.g. with arduino-cli:
+1. Export/compile the sketch as a binary, e.g. with arduino-cli — the
+   version you will publish MUST ride in the image (see above), so the
+   manual command carries the same flag the script does:
    ```bash
    arduino-cli compile --fqbn esp8266:esp8266:nodemcuv2 \
+       --build-property "compiler.cpp.extra_flags=-DFW_VERSION=\\\"1.0.1\\\"" \
        --output-dir ./build arduino/ESP_node
    # -> ./build/ESP_node.ino.bin
 
@@ -448,9 +469,12 @@ from the first release on.
    setting can never brick the node. The settings page repeats the safe
    range for the fleet.
    ```
-   Bump `FW_VERSION` (the sketch's inline default) before compiling a new
-   release.
-2. Dashboard → Firmware → set the version, upload the `.bin`.
+   Without the `-DFW_VERSION` flag the image reports the sketch's fallback
+   and every node re-flashes it once a minute (the boot loop above) — the
+   sketch's inline default is only for IDE builds, there is nothing to bump.
+2. Dashboard → Firmware → set the version, upload the `.bin`. The version
+   you set here must be the SAME string the image was built with
+   (`-DFW_VERSION`), or the fleet's first check flashes it all over again.
 
    **Flash sizes.** The relay keeps ONE image per chip type (`esp8266`,
    `esp32`), and an ESP8266 node refuses an update whose image was built for a
@@ -462,8 +486,10 @@ from the first release on.
    served by one image yet** — flash such nodes by cable (`flash-node.sh`
    picks each chip's layout) and keep OTA to nodes of one flash size.
 3. Nodes check the relay once a minute; when the served version differs
-   from theirs they download, flash, log every step and reboot. Watch the
-   Devices page's Firmware column (and the Logs page) as the fleet updates.
+   from theirs they download, flash, log every step and reboot. Because the
+   image carries the published version, each node takes a release exactly
+   once and reports it afterwards. Watch the Devices page's Firmware column
+   (and the Logs page) as the fleet updates.
 
 ## 6. First bring-up walkthrough
 
@@ -486,6 +512,8 @@ from the first release on.
 | Node shown offline but LEDs on | it is connected but silent — check WiFi strength on the Devices page; the relay closes half-open links automatically. |
 | Toggle shows "delivered to 0" | no node online right now — offline nodes catch up the moment they reconnect (desired state is persisted). |
 | OTA never updates | Firmware page shows what the relay serves; node logs show each check. A refused upload means the file is not an ESP image (missing 0xE9 header). |
+| A node keeps rebooting since an update (never stays online; the serial log shows an OTA flash + restart about every minute) | pre-#160-v4 deploys published images that report the sketch's fallback version instead of the served one, so the node re-flashed the staged image at every check — see the version contract in section 5. Recover without touching the node: deploy any image with the current `ota-deploy.sh` (the esp8266 core must be installed for it — see task #206 if `ota-deploy` says the platform is missing); every looping node takes it in one cycle. |
+| A settings save answers with old bounds ("must be an integer between 2000 and 600000") | the relay or the dashboard on your host predates task #191 — re-run `install-relay.sh` / `install-dash.sh` to update them (both keep existing config/data). A node can also serve stale-looking values while it is stuck in the OTA loop above, because each cycle overwrites it with the staged image. |
 | Dashboard shows "relay unreachable" | the relay service is not running or `relay_url`/`relay_key` in `config.php` do not match the relay's `config.js`. |
 | `setup.php` says "could not create a temporary file" | the web server cannot write the `espdash` folder — `sudo chown www-data:www-data /var/www/html/espdash` (`www-data` is the Debian/Raspberry Pi OS default; `ps aux | grep php-fpm` shows yours), then reload the page. The page detects this itself and shows the same fix before you fill the form. |
 | The `espnode-setup-…` WiFi does not appear | the node is provisioned (it has completed a first successful WiFi connect, flag stored in flash) and SETUP_MODE is not armed — a provisioned node never auto-opens the setup WiFi. To re-enter setup deliberately: Settings page → "WiFi setup re-entry" ON, power-cycle the node, then join the setup WiFi when it appears (with SETUP_MODE armed the window repeats about every minute until you save or the switch goes OFF — task #160). The serial monitor shows the boot decision. |

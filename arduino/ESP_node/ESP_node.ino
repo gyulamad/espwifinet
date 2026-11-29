@@ -71,7 +71,15 @@ static espnet::RemoteLog nodeLog;
 #define ESPNET_SETUP_AP_PASSWORD "espnode1234"  // the setup WiFi's WPA2 password (public by design, per-build overridable)
 #endif
 #ifndef FW_VERSION
-#define FW_VERSION "2.0.0"  // bumped on every shipped release; OTA flashes the relay's image when it differs
+// The version this image reports. The deploy scripts bake the real version
+// in (-DFW_VERSION: ota-deploy.sh the published one, flash-node.sh this
+// tree's git describe — task #160): the OTA check compares the relay's
+// served version against what the image itself says, so the image MUST
+// carry it — a build without it always answers "2.0.0", never matches a
+// staged release, and re-flashes + restarts about once a minute forever.
+// This fallback is for builds outside the scripts (the Arduino IDE); such
+// a node takes a staged release exactly once and then reports its version.
+#define FW_VERSION "2.0.0"
 #endif
 #ifndef DEFAULT_GPIO_PIN
 #define DEFAULT_GPIO_PIN 5

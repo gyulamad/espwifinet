@@ -14,7 +14,13 @@
 # It compiles arduino/ESP_node for the board and uploads it with arduino-cli
 # (the same two commands the manual section shows). The compiled image is the
 # same one the dashboard serves for OTA, so what you flash by cable and what
-# the fleet pulls over the air stay identical.
+# the fleet pulls over the air stay identical — including the version they
+# report: the image is built with this tree's `git describe` baked in
+# (-DFW_VERSION, task #160), the same string an ota-deploy of the same tree
+# publishes, so a cable-flashed node and an OTA image of one tree are the
+# same version and the node never re-flashes over the air for identical
+# code. Outside a git checkout the sketch's fallback version stands (the
+# script says so; such a node takes a staged release exactly once).
 #
 # There is NOTHING to edit first: the sketch carries no config file — the
 # node's WiFi list and its relay address + fleet key are typed on the node's
@@ -272,8 +278,33 @@ make_pyw_shim() { # <interpreter-name>
 make_pyw_shim python3 || say "WARNING: could not write the python3 warning shim - the compile/upload warning scope falls back to the env layer only"
 make_pyw_shim python || say "WARNING: could not write the python warning shim - the compile/upload warning scope falls back to the env layer only"
 
+# ── the version the image reports (task #160) ────────────────────────────
+# The node's OTA check compares the relay's served version against the one
+# ITS image reports; an image that does not carry its build's version answers
+# with the sketch's fallback ("2.0.0"), never matches, and — behind a relay
+# with a staged release — re-flashes + restarts about once a minute, forever.
+# A cable flash therefore bakes the same version an ota-deploy of this tree
+# would publish (git describe, dirty suffix included). Not a git checkout:
+# no flag, the sketch's fallback stands, and the node takes a staged release
+# exactly once — say so instead of failing, the flash itself is still valid.
+FLASH_VERSION="$(git describe --always --dirty 2>/dev/null)" || FLASH_VERSION=""
+case "$FLASH_VERSION" in
+  *-dirty) FLASH_VERSION="$FLASH_VERSION.t$(date +%s)" ;;
+esac
+VER_FLAG=()
+case "$FLASH_VERSION" in
+  ?*) VER_FLAG=(--build-property "compiler.cpp.extra_flags=-DFW_VERSION=\\\"$FLASH_VERSION\\\"")
+      say "image version: $FLASH_VERSION" ;;
+  *)  say "note: not a git checkout - the image reports the sketch's fallback version" ;;
+esac
+
 say "compiling for $FQBN"
-env "$PYW" PATH="$PYW_SHIM_DIR:$PATH" arduino-cli compile --fqbn "$FQBN" --output-dir "$BUILD_DIR" arduino/ESP_node || die "compile failed"
+# ${VER_FLAG[@]+...}: the set -u-safe expansion of a possibly empty array —
+# no flag when there is no version to bake. The \\\" escapes are deliberate:
+# the recipe runs through a shell, which must hand g++ the quotes so
+# FW_VERSION lands as a C string literal, not a bare word.
+env "$PYW" PATH="$PYW_SHIM_DIR:$PATH" arduino-cli compile --fqbn "$FQBN" --output-dir "$BUILD_DIR" arduino/ESP_node \
+  ${VER_FLAG[@]+"${VER_FLAG[@]}"} || die "compile failed"
 BIN="$BUILD_DIR/ESP_node.ino.bin"
 [ -f "$BIN" ] || die "the build did not produce $BIN"
 say "uploading $(wc -c < "$BIN" | tr -d ' ') bytes to $PORT"

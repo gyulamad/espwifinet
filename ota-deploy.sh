@@ -5,15 +5,24 @@
 # online nodes run the new version. The nodes poll the relay about once a
 # minute, download, flash, log every step and reboot by themselves.
 #
+# The published version is baked INTO the compiled image (-DFW_VERSION, task
+# #160): a node compares the relay's served version against the one ITS image
+# reports, so the image must carry the version it is deployed under. Without
+# it the image reports the sketch's fallback ("2.0.0"), the compare never
+# matches, and every node behind the relay re-flashes + restarts about once
+# a minute, forever (the boot loop of the 2026-11-29 report — the node never
+# comes online and re-flashes the staged image over every newer firmware).
+#
 # Usage:
 #   ./ota-deploy.sh [esp8266|esp32|all] [--version V] [--wait SECS]
 #
 #   esp8266|esp32|all   which image(s) to build and publish (default: all)
 #   --version V         the version to publish (default: git describe --always,
-#                       with ".t<epoch>" added on a dirty tree so a dev build
-#                       always re-flashes — the node updates whenever the
-#                       served version DIFFERS from its own, so this also
-#                       rolls back)
+#                       with ".t<epoch>" added on a dirty tree). This exact
+#                       string is compiled INTO the image (-DFW_VERSION), so
+#                       a node running it reports it and never re-flashes;
+#                       any OTHER served version updates a node exactly once
+#                       (that includes rolling back: serve an older version)
 #   --wait SECS         after publishing, poll /api/status until every ONLINE
 #                       node reports the new version, or SECS seconds pass;
 #                       exits non-zero if any node is not updated
@@ -80,7 +89,7 @@ else
   case "$VERSION" in
     *-dirty)
       VERSION="$VERSION.t$(date +%s)"
-      say "WARNING: uncommitted changes - deploying a dev build ($VERSION). It will re-flash every time." ;;
+      say "WARNING: uncommitted changes - deploying a dev build ($VERSION); the nodes take it once, and every re-deploy (a new .t suffix) updates them again." ;;
   esac
 fi
 # The relay accepts 1-32 characters of A-Z a-z 0-9 . _ - (firmware.js).
@@ -107,7 +116,16 @@ for chip in $CHIPS; do
   esac
   say "== Compiling $chip ($FQBN)"
   [ "$chip" = esp8266 ] && say "   NOTE: ONE esp8266 image serves EVERY esp8266 node, built for this flash layout; a node whose chip is smaller refuses it (INSTALL.md section 5, 'Flash sizes')"
-  arduino-cli compile --fqbn "$FQBN" --output-dir "$TMP/$chip" arduino/ESP_node || die "compiling for $chip failed"
+  # The published version rides INSIDE the image (#160): the node's OTA check
+  # compares the served version against its own, so the image must carry it —
+  # without this flag the image reports the sketch's fallback ("2.0.0"),
+  # never matches the served version, and every node re-flashes + restarts
+  # about once a minute, forever. The \\\" escapes are deliberate: the recipe
+  # runs through a shell, which must hand g++ the quotes so FW_VERSION lands
+  # as a C string literal, not a bare word that would not even compile.
+  arduino-cli compile --fqbn "$FQBN" \
+    --build-property "compiler.cpp.extra_flags=-DFW_VERSION=\\\"$VERSION\\\"" \
+    --output-dir "$TMP/$chip" arduino/ESP_node || die "compiling for $chip failed"
   bin="$TMP/$chip/ESP_node.ino.bin"
   [ -f "$bin" ] || die "the build did not produce ESP_node.ino.bin for $chip (looked in $TMP/$chip)"
   # The relay refuses a file without the ESP image magic at upload time —

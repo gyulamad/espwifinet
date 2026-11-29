@@ -70,6 +70,17 @@
 #                explicit -W silences the SyntaxWarning class even under -I
 #                (in both flag orders), while the env alone does not (skips
 #                cleanly on hosts whose python does not emit it).
+#   the version the image reports (#160): the node's OTA check compares the
+#   relay's served version against the image's OWN FW_VERSION, so a cable
+#   flash must bake this tree's version (-DFW_VERSION) the same way an
+#   ota-deploy of the same tree does — an unversioned image behind a relay
+#   with a staged release re-flashes and restarts about once a minute,
+#   forever:
+#   scenario 30: a git checkout -> the compile carries
+#                -DFW_VERSION="<git describe>" (the real git, the same
+#                mechanism scenario 27/29 use for the real python);
+#   scenario 31: not a git checkout -> no flag, the sketch's fallback
+#                stands, and the script says so instead of failing.
 
 set -u
 
@@ -539,6 +550,50 @@ if command -v python3 >/dev/null 2>&1; then
   fi
 else
   echo "[PASS] real python: python3 not available - wiring pinned by the stub scenarios"
+fi
+
+# ── scenario 30: a git checkout bakes its version into the compile (#160) ──
+# the isolated repo copy becomes a real git checkout; the compile argv must
+# carry -DFW_VERSION="<git describe>" — the same string an ota-deploy of this
+# tree would publish, so a cable-flashed node never re-flashes over the air
+# for identical code. The real git rides the PATH for this scenario only.
+mkdir -p "$tmp/bin-git"
+src="$(command -v git 2>/dev/null)" && ln -sf "$src" "$tmp/bin-git/git"
+if [ -n "${src:-}" ]; then
+  git -C "$tmp/node" init -q >/dev/null 2>&1
+  git -C "$tmp/node" add -A >/dev/null 2>&1
+  git -C "$tmp/node" -c user.email=test@invalid -c user.name=test commit -q -m "test copy" >/dev/null 2>&1
+  ver="$(git -C "$tmp/node" describe --always 2>/dev/null)"
+  STUB_BIN_PATH="$tmp/bin-git:$HERMETIC_BASE" run_flash unknown-tabs --port /dev/null
+  if [ -n "$ver" ] \
+     && grep -Fq -- "-DFW_VERSION=\\\"$ver\\\"" "$tmp/stub.log" \
+     && grep -q "image version: $ver" "$tmp/out.txt"; then
+    echo "[PASS] git checkout: the compile bakes this tree's version (-DFW_VERSION=\"$ver\")"
+  else
+    echo "[FAIL] git checkout: the compile did not bake the tree's version ('$ver'); compile log:"
+    cat "$tmp/stub.log" 2>/dev/null; fail=1
+  fi
+else
+  echo "[PASS] git checkout: git not available on this host - the version bake is pinned by test_ota_deploy.sh"
+fi
+
+# ── scenario 31: not a git checkout -> honest fallback, no flag (#160) ──
+# a fresh copy without .git (and, like every other scenario, no git on the
+# hermetic PATH): the compile carries NO -DFW_VERSION and the script says the
+# sketch's fallback stands instead of failing — the flash itself is valid.
+mkdir -p "$tmp/node-nogit/arduino/ESP_node"
+cp "$repo/flash-node.sh" "$tmp/node-nogit/flash-node.sh"
+printf 'void setup() {}\nvoid loop() {}\n' > "$tmp/node-nogit/arduino/ESP_node/ESP_node.ino"
+: > "$tmp/stub.log"
+STUB_BOARD_LIST=unknown-tabs STUB_LOG="$tmp/stub.log" STUB_ENV="$tmp/env.log" \
+  STUB_COUNT="$tmp/upload.count" UPLOAD_RETRY_DELAY=0 \
+  PATH="$HERMETIC_BASE" bash "$tmp/node-nogit/flash-node.sh" --port /dev/null > "$tmp/out.txt" 2> "$tmp/err.txt"
+if ! grep -q 'DFW_VERSION' "$tmp/stub.log" \
+   && grep -q 'not a git checkout - the image reports the sketch.s fallback version' "$tmp/out.txt"; then
+  echo "[PASS] not a git checkout: no version flag, the fallback is announced, the flash proceeds"
+else
+  echo "[FAIL] not a git checkout: expected no DFW_VERSION flag plus the fallback note; log:"
+  cat "$tmp/stub.log" "$tmp/out.txt" "$tmp/err.txt" 2>/dev/null; fail=1
 fi
 
 if [ "$fail" -eq 0 ]; then
