@@ -66,14 +66,58 @@ class Relay
             return ['ok' => false, 'error' => 'relay unreachable: ' . $err];
         }
         $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $ctype = (string) curl_getinfo($ch, CURLINFO_CONTENT_TYPE);
         curl_close($ch);
 
         $decoded = json_decode($text, true);
         if (json_last_error() !== JSON_ERROR_NONE) {
-            return ['ok' => ($status >= 200 && $status < 300), 'status' => $status, 'body' => null, 'raw' => $text];
+            // #189 v2: a non-JSON answer (an HTML 404 from a relay build that
+            // predates an endpoint, a proxy error page, a crash banner) used to
+            // arrive here with no 'error' at all, so the pages rendered a blind
+            // "The relay refused the request." Name the layer instead: the
+            // status, the content type and the body's own banner.
+            return ['ok' => false, 'status' => $status, 'body' => null, 'raw' => $text,
+                'error' => 'the relay answered HTTP ' . self::httpLabel($status)
+                    . ' with a non-JSON ' . self::contentType($ctype)
+                    . ' body ("' . self::bodyBanner($text) . '")'];
         }
         $ok = ($status >= 200 && $status < 300);
-        // The relay signals business failures with 4xx + {errors:[...]}.
-        return ['ok' => $ok, 'status' => $status, 'body' => $decoded];
+        if (!$ok) {
+            // The relay signals business failures with 4xx + {errors:[...]}.
+            // Whatever the shape, the failure carries its own named message:
+            // the relay's first error, its singular error, or the body banner.
+            $theirErrors = is_array($decoded['errors'] ?? null) ? $decoded['errors'] : [];
+            $detail = is_string($theirErrors[0] ?? null) ? $theirErrors[0]
+                : (is_string($decoded['error'] ?? null) ? $decoded['error']
+                    : self::bodyBanner(json_encode($decoded) ?: $text));
+            return ['ok' => false, 'status' => $status, 'body' => $decoded,
+                'error' => 'the relay answered HTTP ' . self::httpLabel($status) . ': ' . $detail];
+        }
+        return ['ok' => true, 'status' => $status, 'body' => $decoded];
+    }
+
+    // The first meaningful line of a body, tags stripped and capped — enough
+    // to identify the answer ("Cannot POST /api/devices/register", "Internal
+    // Server Error"), never enough to dump a pageful of HTML into a message.
+    // Rendered through e() by every caller (Layout::messages), so the banner
+    // cannot inject markup.
+    private static function bodyBanner($text)
+    {
+        $clean = trim(preg_replace('/\s+/', ' ', strip_tags((string) $text)));
+        if ($clean === '') {
+            return 'empty body';
+        }
+        return strlen($clean) > 120 ? substr($clean, 0, 120) . '…' : $clean;
+    }
+
+    private static function contentType($ctype)
+    {
+        $short = trim(explode(';', (string) $ctype)[0]);
+        return $short === '' ? 'unknown content type' : $short;
+    }
+
+    private static function httpLabel($status)
+    {
+        return $status > 0 ? (string) $status : 'no answer';
     }
 }

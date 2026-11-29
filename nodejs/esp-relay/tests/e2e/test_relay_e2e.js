@@ -181,6 +181,48 @@ async function main() {
     assert.strictEqual(res.status, 401);
   });
 
+  // #189 v2: every /api refusal is JSON with the documented {errors:[...]}
+  // shape. The pre-v2 relay answered an unknown route with Express's HTML
+  // "Cannot POST ..." page and a 401 with a singular {error} body — both
+  // invisible to the dashboard's error chain, which rendered them as a blind
+  // "The relay refused the request." (the round-10 testing report).
+  await step('every /api refusal stays JSON: unknown route, malformed body, wrong key', async () => {
+    const unknown = await fetch(`http://127.0.0.1:${httpPort}/api/not/an/endpoint`, {
+      method: 'POST',
+      headers: { 'X-API-Key': RELAY_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'node-1' }),
+    });
+    assert.strictEqual(unknown.status, 404);
+    assert.match(unknown.headers.get('content-type') || '', /^application\/json/);
+    const unknownJson = await unknown.json();
+    assert.ok(Array.isArray(unknownJson.errors));
+    assert.ok(unknownJson.errors[0].includes('no such relay endpoint: POST /api/not/an/endpoint'));
+
+    const malformed = await fetch(`http://127.0.0.1:${httpPort}/api/devices/register`, {
+      method: 'POST',
+      headers: { 'X-API-Key': RELAY_KEY, 'Content-Type': 'application/json' },
+      body: '{not-json',
+    });
+    assert.strictEqual(malformed.status, 400);
+    assert.match(malformed.headers.get('content-type') || '', /^application\/json/);
+    const malformedJson = await malformed.json();
+    assert.ok(Array.isArray(malformedJson.errors));
+    // the parser's wording differs across node versions ("Unexpected token…"
+    // / "Expected property name…") — pin the layer, not the version
+    assert.ok(malformedJson.errors[0].includes('JSON'));
+
+    const denied = await fetch(`http://127.0.0.1:${httpPort}/api/devices/register`, {
+      method: 'POST',
+      headers: { 'X-API-Key': 'nope', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'node-1' }),
+    });
+    assert.strictEqual(denied.status, 401);
+    assert.match(denied.headers.get('content-type') || '', /^application\/json/);
+    const deniedJson = await denied.json();
+    assert.ok(Array.isArray(deniedJson.errors));
+    assert.ok(deniedJson.errors[0].includes('unauthorized'));
+  });
+
   await step('status starts empty with gpio off', async () => {
     const { json } = await api(httpPort, 'GET', '/api/status');
     assert.strictEqual(json.desiredGpio, 'off');

@@ -90,7 +90,10 @@ function requireRelayKey(req, res, next) {
   const keyBuf = Buffer.from(req.get('X-API-Key') || '');
   const refBuf = Buffer.from(RELAY_KEY);
   if (keyBuf.length !== refBuf.length || !crypto.timingSafeEqual(keyBuf, refBuf)) {
-    res.status(401).json({ error: 'unauthorized' });
+    // #189 v2: the documented failure shape is 4xx + {errors:[...]} — the old
+    // singular {error} body was invisible to the dashboard's error chain and
+    // rendered as a blind "The relay refused the request." there.
+    res.status(401).json({ errors: ['unauthorized — the X-API-Key header must carry the shared relay key'] });
     return;
   }
   next();
@@ -746,12 +749,27 @@ app.get('/healthz', (req, res) => {
   res.json({ ok: true, nodes: fleet.size, connected: connected.size, desiredGpio });
 });
 
+// #189 v2: an unmatched /api route is a JSON 404 with the documented
+// {errors:[...]} shape — never Express's HTML "Cannot POST ..." page. That
+// HTML page is exactly what turned "the relay service predates the registry
+// endpoints" into an unparseable answer (and then a blind generic refusal)
+// on the dashboard, so it must not exist on /api. /healthz and /firmware
+// keep their plain answers for their non-JSON clients.
+app.use('/api', (req, res) => {
+  res.status(404).json({ errors: [`no such relay endpoint: ${req.method} ${req.originalUrl}`] });
+});
+
 // JSON error handler last: API callers always get JSON, never an HTML stack.
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
   logsError(`http error: ${errorMessage(err)}`);
-  if (res.headersSent) return;
-  res.status(err.status || 500).json({ error: errorMessage(err) });
+  if (res.headersSent) { next(err); return; }
+  const status = Number(err && err.status) || 500;
+  // The documented business-failure shape ({errors:[...]}) so a client can
+  // render errors[0] the same way it renders a route's own 400s; a 5xx keeps
+  // its detail out of the wire (it is in the relay log right above) instead
+  // of leaking paths or stack fragments.
+  res.status(status).json({ errors: [status >= 500 ? 'internal relay error (details in the relay log)' : errorMessage(err)] });
 });
 
 nodeServer.listen(NODE_PORT, () => {

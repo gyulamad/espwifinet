@@ -152,14 +152,24 @@ fi
 # every php file plus a real e2e of setup.php's first-run write (the
 # read-only-folder failure and the success path), driven through php -S.
 # Skipped gracefully on machines without php/curl.
+# #189 v2 adds the relay client e2e: the real Relay.php class against the
+# real relay process and an HTML-404 stub (the stale-relay signature), so
+# every refusal the dashboard can render is a named-layer message. Needs node
+# to boot the relay; skips gracefully without it (the skip note lives in the
+# harness next to the dependency checks it mirrors).
 echo ""
-echo "── php dashboard: lint + setup e2e (#144) ──"
+echo "── php dashboard: lint + setup e2e (#144) + relay client e2e (#189 v2) ──"
 if command -v php >/dev/null 2>&1; then
   find php -name '*.php' -exec php -l {} \; | grep -v "No syntax errors" && fail=1
   if command -v curl >/dev/null 2>&1; then
     bash tests/php/test_setup_e2e.sh || fail=1
   else
     echo "setup e2e skipped (no curl)"
+  fi
+  if command -v node >/dev/null 2>&1; then
+    php tests/php/test_relay_client.php || fail=1
+  else
+    echo "relay client e2e skipped (no node)"
   fi
 else
   echo "php checks skipped (no php)"

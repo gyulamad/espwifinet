@@ -28,7 +28,14 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
                 : e($deviceId) . ' forgotten — its registered legs (and their switches) went with it.';
         } else {
             $bodyErrors = is_array($res['body']['errors'] ?? null) ? $res['body']['errors'] : [];
-            $_SESSION['devices_errors'] = [$bodyErrors[0] ?? ($res['error'] ?? 'The relay refused the request.')];
+            $msg = $bodyErrors[0] ?? ($res['error'] ?? 'The relay refused the request.');
+            // #189 v2: HTTP 404 on this POST is the signature of a relay
+            // service that predates the registry endpoints (the dashboard was
+            // updated, the relay was not) — name the operational fix too.
+            if (($res['status'] ?? 0) === 404) {
+                $msg .= ' — the running relay does not have this endpoint; update nodejs/esp-relay on the relay machine and restart the relay service';
+            }
+            $_SESSION['devices_errors'] = [$msg];
         }
     } else {
         $_SESSION['devices_errors'] = ['invalid device id'];
