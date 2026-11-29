@@ -425,7 +425,12 @@ Details worth knowing:
 API key once, then `./ota-deploy.sh [esp8266|esp32|all] [--version V]
 [--wait SECS]` compiles the sketch, checks the image magic, publishes to the
 relay's firmware API and (with `--wait`) reports every node's version until
-the online fleet runs the release. The section below is what it does, by
+the online fleet runs the release. **A missing board core installs itself**
+(task #206): `esp8266:esp8266` / `esp32:esp32` are third-party platforms the
+default arduino-cli index does not know, so the script runs
+`arduino-cli core update-index` + `core install` with the boards manager URL
+from this document when `core list` lacks one, and stops with the by-hand
+commands only if that install fails. The section below is what it does, by
 hand.
 
 **The published version rides inside the image (task #160).** A node checks

@@ -27,7 +27,8 @@
 #                       node reports the new version, or SECS seconds pass;
 #                       exits non-zero if any node is not updated
 #
-# Needs: arduino-cli (the core for each board you deploy), curl, git.
+# Needs: arduino-cli (the core for each board you deploy — a missing core is
+#                       installed by the script itself, task #206), curl, git.
 # Settings: ota.conf (copy ota.example.conf and fill in RELAY_URL + RELAY_KEY;
 # the key is sent from a mode-600 header file, never on a command line where
 # `ps` would show it).
@@ -80,6 +81,38 @@ case "$WHAT" in
   all)     CHIPS="esp8266 esp32" ;;
   *)       CHIPS="$WHAT" ;;
 esac
+
+# ── the board cores must be installed (task #206) ────────────────────────
+# esp8266:esp8266 and esp32:esp32 are third-party platforms: arduino-cli's
+# default index does not know them, so on a machine that has not flashed a
+# node yet the compile dies with "Platform 'esp8266:esp8266' not found:
+# platform not installed / is not found in any known index / Maybe you need
+# to add a 3rd party URL?" — exactly what the first OTA deploy hit. The
+# script installs a missing core itself (the boards manager URLs are the
+# ones INSTALL.md names) instead of failing mid-deploy; only a FAILED
+# install stops the run, with the exact by-hand commands.
+CORE_URL_ESP8266="${CORE_URL_ESP8266:-https://arduino.esp8266.com/stable/package_esp8266com_index.json}"
+CORE_URL_ESP32="${CORE_URL_ESP32:-https://espressif.github.io/arduino-esp32/package_esp32_index.json}"
+
+core_installed() { # <platform id, e.g. esp8266:esp8266> — is it in core list?
+  arduino-cli core list 2>/dev/null | awk -v p="$1" '$1 == p { found=1 } END { exit found ? 0 : 1 }'
+}
+
+for chip in $CHIPS; do
+  case "$chip" in
+    esp8266) PLATFORM="esp8266:esp8266"; CORE_URL="$CORE_URL_ESP8266" ;;
+    esp32)   PLATFORM="esp32:esp32";     CORE_URL="$CORE_URL_ESP32" ;;
+  esac
+  core_installed "$PLATFORM" && continue
+  say "the $PLATFORM core is not installed - installing it (Boards Manager URL: $CORE_URL)"
+  arduino-cli core update-index --additional-urls "$CORE_URL" \
+    || die "updating the board index failed - by hand: arduino-cli core update-index --additional-urls $CORE_URL"
+  arduino-cli core install "$PLATFORM" --additional-urls "$CORE_URL" \
+    || die "installing the $PLATFORM core failed - by hand: arduino-cli core install $PLATFORM --additional-urls $CORE_URL"
+  core_installed "$PLATFORM" \
+    || die "the $PLATFORM core still does not show in 'arduino-cli core list' although the install did not fail - check which data directory this arduino-cli uses (arduino-cli config dump)"
+  say "   installed $PLATFORM"
+done
 
 # ── version ──────────────────────────────────────────────────────────────
 if [ -n "$VERSION_ARG" ]; then

@@ -9,7 +9,9 @@
 #   6. firmware stack budget (frame sizes, tests/stack_budget.sh, g++)
 #   7. flash-node.sh port detection (#165: stub arduino-cli, unknown-board tables)
 #   8. ota-deploy.sh version baking + publish/wait (#160: the deployed image
-#      must carry the published version, or every node OTA-flash-loops)
+#      must carry the published version, or every node OTA-flash-loops) AND
+#      core provisioning (#206: a missing esp8266/esp32 core installs itself
+#      with the documented boards manager URL, stub arduino-cli) not found in any known index / Maybe you need to add a 3rd party URL?': esp8266:esp8266 and esp32:esp32 are third-party platforms the default arduino-cli index does not know, and ota-deploy.sh only discovered that at the compile - three lines into the deploy on a machine that has never flashed a node (the tester's report). The script now provisions a missing board core itself before the build: for each chip it compiles, 'arduino-cli core list' is checked (the real output shape: the platform id is one field, esp8266:esp8266 3.1.2), a missing core runs 'core update-index' + 'core install' with the boards manager URL INSTALL.md names (esp8266: arduino.esp8266.com/stable, esp32: espressif.github.io/arduino-esp32; overridable CORE_URL_ESP8266/CORE_URL_ESP32 via ota.conf or the environment), the install is re-verified from core list (a silent install that leaves the platform invisible stops the run naming the data-directory check), and only a FAILED install/update stops the deploy - with the exact by-hand commands, not the raw index error. An installed core costs one 'core list' and zero churn (no update-index, no install, the flow as before). Tests: tests/shell/test_ota_deploy.sh drives the REAL script against a stub arduino-cli (core list answers in the real one-field platform-id shape, core install feeds the next core list, compile REFUSES an uninstalled platform with the exact #206 wording, like a real arduino-cli) and a stub curl: 7 scenarios - the missing esp8266 core installs via the documented URL before the compile and the publish follows (the tester's exact FQBN esp8266:esp8266:generic:eesz=1M); an installed core means zero install churn; 'all' provisions both cores each from its own URL and publishes both images; a failed install and a failed update-index each stop with the by-hand command and nothing compiled/published; a real compile failure still fails (provisioning must not swallow it); an install that exits 0 but never shows in core list dies naming the check. Negative control verified: the pre-fix script on the identical stub flow reproduces the tester's exact three-line failure and exits FAILED (compiling for esp8266 failed), the fixed script completes the same flow. ./run_tests.sh ALL TESTS PASSED (php + arduino-cli gates skip here as before, no PHP files touched; the new suite runs in the no-php sandbox, the real-board gate stays where arduino-cli exists). INSTALL.md section 5 documents the self-install; ota.example.conf names the two CORE_URL_* overrides.
 #
 # Usage: ./run_tests.sh   (installs the relay's npm dependencies if missing)
 set -u
@@ -110,17 +112,29 @@ echo ""
 echo "── flash-node.sh port detection, erase names, verified upload (#165, #173, #174) ──"
 bash tests/shell/test_flash_node.sh || fail=1
 
-# #160 (v4): the OTA boot loop — the node's OTA check compares the relay's
-# served version against the image's OWN FW_VERSION, so an image compiled
-# without the published version (-DFW_VERSION) never matches it and every
-# node behind a relay with a staged release re-flashes + restarts about once
-# a minute, forever (the 2026-11-29 "node keeps rebooting" report).
-# tests/shell/test_ota_deploy.sh drives the real script with stub
-# arduino-cli/curl/git and pins the baked version on both the compile argv
-# and the publish URL, the dev-build suffix, the --wait verdicts, the
-# version-charset refusal and the local 0xE9 magic gate.
-echo ""
-echo "── ota-deploy.sh version baking + publish/wait (#160) ──"
+    # COMPOSED (release round 11): #160 (v4) and #206 (v1) both rewrote
+    # tests/shell/test_ota_deploy.sh from the same base, so the release
+    # composed the two scenario sets onto one file (14 scenarios, both
+    # authors' pins, one shared stub).
+    # #160 (v4): the OTA boot loop — the node's OTA check compares the relay's
+    # served version against the image's OWN FW_VERSION, so an image compiled
+    # without the published version (-DFW_VERSION) never matches it and every
+    # node behind a relay with a staged release re-flashes + restarts about once
+    # a minute, forever (the 2026-11-29 "node keeps rebooting" report).
+    # #206: the first OTA deploy on a machine without the esp8266/esp32 cores
+    # died with the raw "Platform ... not found: platform not installed / Maybe
+    # you need to add a 3rd party URL?" — ota-deploy.sh now installs a missing
+    # core itself (the URLs from INSTALL.md).
+    # tests/shell/test_ota_deploy.sh drives the real script with stub
+    # arduino-cli/curl/git and pins the baked version on both the compile argv
+    # and the publish URL, the dev-build suffix, the --wait verdicts, the
+    # version-charset refusal, the local 0xE9 magic gate AND the core
+    # provisioning: the self-install from the documented boards manager URLs
+    # (before the compile), the no-churn installed path, the both-cores `all`,
+    # the failed install / failed index update / silent-missing stops and the
+    # compile-failure pass-through.
+    echo ""
+    echo "── ota-deploy.sh version baking + publish/wait (#160) + core provisioning (#206) ──"
 bash tests/shell/test_ota_deploy.sh || fail=1
 
 # #171: the setup form's browser script (Show/Hide toggles, row add/remove)
