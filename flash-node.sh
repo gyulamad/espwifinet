@@ -293,16 +293,19 @@ case "$FLASH_VERSION" in
 esac
 VER_FLAG=()
 case "$FLASH_VERSION" in
-  ?*) VER_FLAG=(--build-property "compiler.cpp.extra_flags=-DFW_VERSION=\\\"$FLASH_VERSION\\\"")
+  ?*) VER_FLAG=(--build-property "compiler.cpp.extra_flags=-DFW_VERSION=$FLASH_VERSION")
       say "image version: $FLASH_VERSION" ;;
   *)  say "note: not a git checkout - the image reports the sketch's fallback version" ;;
 esac
 
 say "compiling for $FQBN"
 # ${VER_FLAG[@]+...}: the set -u-safe expansion of a possibly empty array —
-# no flag when there is no version to bake. The \\\" escapes are deliberate:
-# the recipe runs through a shell, which must hand g++ the quotes so
-# FW_VERSION lands as a C string literal, not a bare word.
+# no flag when there is no version to bake. The value is a BARE TOKEN, no
+# quotes (#241): each arduino-cli release wraps or unwraps a build property
+# differently, so a quoted value survives one shell layer and reaches the
+# compiler as stray backslashes around the macro on the next. A bare token
+# crosses every layer unchanged; the sketch stringifies it (FW_TEXT) into
+# the C string literal.
 env "$PYW" PATH="$PYW_SHIM_DIR:$PATH" arduino-cli compile --fqbn "$FQBN" --output-dir "$BUILD_DIR" arduino/ESP_node \
   ${VER_FLAG[@]+"${VER_FLAG[@]}"} || die "compile failed"
 BIN="$BUILD_DIR/ESP_node.ino.bin"

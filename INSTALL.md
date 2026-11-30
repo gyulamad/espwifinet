@@ -436,15 +436,18 @@ hand.
 **The published version rides inside the image (task #160).** A node checks
 the relay about once a minute and compares the SERVED version against what
 its own image reports (`FW_VERSION`). The deploy script therefore compiles
-with `-DFW_VERSION="<version>"`, so an image reports exactly the version it
-was deployed under: every node takes each published release exactly once and
-then stops. An image compiled WITHOUT that flag always reports the sketch's
-inline fallback (`2.0.0`), never matches, and every node behind the relay
-re-flashes + restarts about once a minute, forever — the node never comes
-online, and each cycle overwrites whatever newer firmware it ran with the
-staged image. If your fleet shows that loop (a node "keeps rebooting" since
-an update), publish any image with the current `ota-deploy.sh` — every
-looping node takes it in one cycle and stays.
+with `-DFW_VERSION=<version>` — a BARE TOKEN, no quotes (task #241: each
+arduino-cli release wraps or unwraps a build property differently, so a
+quoted value survives one shell layer and reaches the compiler as stray
+backslashes around the macro on the next) — so an image reports exactly the
+version it was deployed under: every node takes each published release
+exactly once and then stops. An image compiled WITHOUT that flag always
+reports the sketch's inline fallback (`2.0.0`), never matches, and every
+node behind the relay re-flashes + restarts about once a minute, forever —
+the node never comes online, and each cycle overwrites whatever newer
+firmware it ran with the staged image. If your fleet shows that loop (a node
+"keeps rebooting" since an update), publish any image with the current
+`ota-deploy.sh` — every looping node takes it in one cycle and stays.
 
 OTA replaces the sketch a node is ALREADY running, so it never serves as
 the first install: flash a node's first image over a cable (section 3,
@@ -453,10 +456,11 @@ from the first release on.
 
 1. Export/compile the sketch as a binary, e.g. with arduino-cli — the
    version you will publish MUST ride in the image (see above), so the
-   manual command carries the same flag the script does:
+   manual command carries the same flag the script does (a bare token, no
+   quotes; the sketch turns the token into the string):
    ```bash
    arduino-cli compile --fqbn esp8266:esp8266:nodemcuv2 \
-       --build-property "compiler.cpp.extra_flags=-DFW_VERSION=\\\"1.0.1\\\"" \
+       --build-property "compiler.cpp.extra_flags=-DFW_VERSION=1.0.1" \
        --output-dir ./build arduino/ESP_node
    # -> ./build/ESP_node.ino.bin
 
@@ -480,7 +484,6 @@ from the first release on.
 2. Dashboard → Firmware → set the version, upload the `.bin`. The version
    you set here must be the SAME string the image was built with
    (`-DFW_VERSION`), or the fleet's first check flashes it all over again.
-
    **Flash sizes.** The relay keeps ONE image per chip type (`esp8266`,
    `esp32`), and an ESP8266 node refuses an update whose image was built for a
    larger flash than its chip has (the core's updater: "new Flash config

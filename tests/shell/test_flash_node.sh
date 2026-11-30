@@ -77,8 +77,8 @@
 #   with a staged release re-flashes and restarts about once a minute,
 #   forever:
 #   scenario 30: a git checkout -> the compile carries
-#                -DFW_VERSION="<git describe>" (the real git, the same
-#                mechanism scenario 27/29 use for the real python);
+#                -DFW_VERSION=<git describe> (a bare token, #241; the real
+#                git, the same mechanism scenario 27/29 use for the real python);
 #   scenario 31: not a git checkout -> no flag, the sketch's fallback
 #                stands, and the script says so instead of failing.
 
@@ -554,8 +554,9 @@ fi
 
 # ── scenario 30: a git checkout bakes its version into the compile (#160) ──
 # the isolated repo copy becomes a real git checkout; the compile argv must
-# carry -DFW_VERSION="<git describe>" — the same string an ota-deploy of this
-# tree would publish, so a cable-flashed node never re-flashes over the air
+# carry -DFW_VERSION=<git describe> (a bare token, #241) — the same string an
+# ota-deploy of this tree would publish, so a cable-flashed node never
+# re-flashes over the air
 # for identical code. The real git rides the PATH for this scenario only.
 mkdir -p "$tmp/bin-git"
 src="$(command -v git 2>/dev/null)" && ln -sf "$src" "$tmp/bin-git/git"
@@ -566,9 +567,9 @@ if [ -n "${src:-}" ]; then
   ver="$(git -C "$tmp/node" describe --always 2>/dev/null)"
   STUB_BIN_PATH="$tmp/bin-git:$HERMETIC_BASE" run_flash unknown-tabs --port /dev/null
   if [ -n "$ver" ] \
-     && grep -Fq -- "-DFW_VERSION=\\\"$ver\\\"" "$tmp/stub.log" \
+     && grep -Fq -- "-DFW_VERSION=$ver" "$tmp/stub.log" \
      && grep -q "image version: $ver" "$tmp/out.txt"; then
-    echo "[PASS] git checkout: the compile bakes this tree's version (-DFW_VERSION=\"$ver\")"
+    echo "[PASS] git checkout: the compile bakes this tree's version (-DFW_VERSION=$ver)"
   else
     echo "[FAIL] git checkout: the compile did not bake the tree's version ('$ver'); compile log:"
     cat "$tmp/stub.log" 2>/dev/null; fail=1

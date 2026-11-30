@@ -72,14 +72,21 @@ static espnet::RemoteLog nodeLog;
 #endif
 #ifndef FW_VERSION
 // The version this image reports. The deploy scripts bake the real version
-// in (-DFW_VERSION: ota-deploy.sh the published one, flash-node.sh this
-// tree's git describe — task #160): the OTA check compares the relay's
-// served version against what the image itself says, so the image MUST
-// carry it — a build without it always answers "2.0.0", never matches a
-// staged release, and re-flashes + restarts about once a minute forever.
-// This fallback is for builds outside the scripts (the Arduino IDE); such
-// a node takes a staged release exactly once and then reports its version.
-#define FW_VERSION "2.0.0"
+// in (-DFW_VERSION=<version>: ota-deploy.sh the published one, flash-node.sh
+// this tree's git describe — task #160) as a BARE TOKEN, no quotes: each
+// arduino-cli release wraps or unwraps a build property differently, so a
+// quoted value survives one shell layer and reaches the compiler as stray
+// backslashes around the macro on the next (task #241's "stray '\\' in
+// program" at FW_VERSION after a system reinstall pulled a newer
+// arduino-cli). A bare token crosses every layer unchanged, and FW_TEXT
+// below stringifies it into the C string the OTA check compares. The OTA
+// check compares the relay's served version against what the image itself
+// says, so the image MUST carry it — a build without it always answers
+// "2.0.0", never matches a staged release, and re-flashes + restarts about
+// once a minute forever. This fallback is for builds outside the scripts
+// (the Arduino IDE); such a node takes a staged release exactly once and
+// then reports its version.
+#define FW_VERSION 2.0.0        // a bare token on purpose (see above); FW_TEXT stringifies it
 #endif
 #ifndef DEFAULT_GPIO_PIN
 #define DEFAULT_GPIO_PIN 5
@@ -170,7 +177,16 @@ static uint32_t portalClosedMs = 0;  // when the last window handed back (#152)
 static String deviceAuto;
 static const char* DEVICE = nullptr; // filled in setup()
 
-static const char* FW = FW_VERSION;
+// The -DFW_VERSION the deploy scripts pass is a bare token, no quotes (see
+// the fallback above). FW_TEXT turns it into the C string literal the OTA
+// check and the dashboard compare. Two levels: # stringifies its argument
+// UNexpanded, so FW_VERSION is expanded first and the token sequence it
+// stands for becomes one string ("2.0.0", "64a223d", "abc1234-dirty.t..." —
+// tokens that were adjacent stay adjacent, so a git-describe version keeps
+// its exact spelling).
+#define FW_TEXT2(x) #x
+#define FW_TEXT(x) FW_TEXT2(x)
+static const char* FW = FW_TEXT(FW_VERSION);
 
 // ── runtime state ──
 static espnet::RelayConnection relay;

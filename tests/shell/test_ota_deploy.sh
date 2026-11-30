@@ -8,8 +8,9 @@
 #
 #   task #160 (v4) - the boot-loop fix (the deployed image bakes its version):
 #     v1: THE regression pin — the compile argv carries
-#         -DFW_VERSION="<published version>" and the publish URL the same
-#         string (fails on the pre-fix script: negative control);
+#         -DFW_VERSION=<published version> (a bare token, #241) and the
+#         publish URL the same string (fails on the pre-fix script: negative
+#         control);
 #     v2: `all` bakes the version into BOTH chip builds and publishes both;
 #     v3: a dirty tree (stub git describes abc1234-dirty) deploys
 #         abc1234-dirty.t<epoch>, warns, and the version reaches BOTH the
@@ -203,7 +204,7 @@ OTA_CORES_INITIAL="esp8266:esp8266 3.1.2" run_ota --version vtest.1 esp8266
 rc=$?
 expect "v1 pin: exit 0 on a one-chip deploy" test "$rc" -eq 0
 expect "v1 pin: the compile bakes the published version (the boot-loop fix)" \
-  grep -Fq 'compile --fqbn esp8266:esp8266:nodemcuv2 --build-property compiler.cpp.extra_flags=-DFW_VERSION=\"vtest.1\" --output-dir' "$tmp/stub.log"
+  grep -Fq 'compile --fqbn esp8266:esp8266:nodemcuv2 --build-property compiler.cpp.extra_flags=-DFW_VERSION=vtest.1 --output-dir' "$tmp/stub.log"
 expect "v1 pin: the publish URL carries the same version" \
   grep -Fq 'POST http://relay.test/api/firmware?chip=esp8266&version=vtest.1' "$tmp/stub.log"
 
@@ -212,7 +213,7 @@ OTA_CORES_INITIAL="esp8266:esp8266 3.1.2
 esp32:esp32 3.0.0" run_ota --version vtest.2 all
 rc=$?
 expect "v2: exit 0 for both chips" test "$rc" -eq 0
-n="$(grep -Fc -- '-DFW_VERSION=\"vtest.2\"' "$tmp/stub.log")"
+n="$(grep -Fc -- '-DFW_VERSION=vtest.2' "$tmp/stub.log")"
 expect "v2: both chip builds bake the version" test "$n" -eq 2
 n="$(grep -Ec 'POST http://relay.test/api/firmware\?chip=.*&version=vtest.2' "$tmp/stub.log")"
 expect "v2: both publish URLs carry it" test "$n" -eq 2
@@ -224,7 +225,7 @@ expect "v3: exit 0 on the dev build" test "$rc" -eq 0
 expect "v3: the dev-build warning is printed" \
   grep -q 'WARNING: uncommitted changes' "$tmp/out.txt"
 expect "v3: the suffixed version reaches the compile" \
-  grep -Eq -- '-DFW_VERSION=\\"abc1234-dirty\.t[0-9]+\\"' "$tmp/stub.log"
+  grep -Eq -- '-DFW_VERSION=abc1234-dirty\.t[0-9]+' "$tmp/stub.log"
 expect "v3: the suffixed version reaches the publish URL" \
   grep -Eq 'POST http://relay.test/api/firmware\?chip=esp8266&version=abc1234-dirty\.t[0-9]+' "$tmp/stub.log"
 

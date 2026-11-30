@@ -153,11 +153,15 @@ for chip in $CHIPS; do
   # compares the served version against its own, so the image must carry it —
   # without this flag the image reports the sketch's fallback ("2.0.0"),
   # never matches the served version, and every node re-flashes + restarts
-  # about once a minute, forever. The \\\" escapes are deliberate: the recipe
-  # runs through a shell, which must hand g++ the quotes so FW_VERSION lands
-  # as a C string literal, not a bare word that would not even compile.
+  # about once a minute, forever. The value is a BARE TOKEN, no quotes
+  # (#241): each arduino-cli release wraps or unwraps a build property
+  # differently, so a quoted value survives one shell layer and reaches the
+  # compiler as stray backslashes around the macro on the next ("stray '\\'
+  # in program" at FW_VERSION after a fresh arduino-cli install). A bare
+  # token crosses every layer unchanged; the sketch stringifies it (FW_TEXT)
+  # into the C string literal.
   arduino-cli compile --fqbn "$FQBN" \
-    --build-property "compiler.cpp.extra_flags=-DFW_VERSION=\\\"$VERSION\\\"" \
+    --build-property "compiler.cpp.extra_flags=-DFW_VERSION=$VERSION" \
     --output-dir "$TMP/$chip" arduino/ESP_node || die "compiling for $chip failed"
   bin="$TMP/$chip/ESP_node.ino.bin"
   [ -f "$bin" ] || die "the build did not produce ESP_node.ino.bin for $chip (looked in $TMP/$chip)"
