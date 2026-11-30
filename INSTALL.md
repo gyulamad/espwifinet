@@ -35,13 +35,14 @@ Directory layout:
 
 ## 0. The scripts at a glance (automated install)
 
-Every manual walk-through below has a script that automates it — run each
-from the repository root:
+Every manual walk-through below has an automation: the shell scripts run
+from the repository root, and the dashboard installs from the browser
+(install.php):
 
-| script | automates | what it does |
+| automation | automates | what it does |
 | --- | --- | --- |
 | `./install-relay.sh` | section 1 | copies the relay code into /opt/espwifinet/esp-relay, generates config.js with two fresh keys (printed once), installs and starts the systemd service, health-checks it, opens the firewall ports |
-| `./install-dash.sh` | section 2 | installs php + php-curl when missing (skip with NO_APT=1), copies php/espdash into /var/www/html/espdash with correct file modes, hands the folder to the web server user |
+| `install.php` (web) | section 2 | the one-file dashboard installer: download it from the repository, drop it into the web root, open it in a browser — it fetches the dashboard (a GitHub branch/commit, `develop` by default, or an uploaded zip), extracts it into `espdash/` with sane modes, never touches an existing `config.php` and hands over to the app's own setup page; no shell, no sudo |
 | `./flash-node.sh [--board esp8266\|esp32] [--port P] [--erase]` | section 3 | detects the node's serial port, compiles the sketch and uploads it; `--erase` factory-resets the node first |
 | `./ota-deploy.sh [esp8266\|esp32\|all] [--version V] [--wait SECS]` | section 5, steps 1-2 | compiles, verifies the image, publishes it to the relay's firmware API; `--wait` polls until every online node runs the release |
 
@@ -135,11 +136,21 @@ Data written by the relay (all inside the relay folder, add to your backups):
 
 ## 2. Install the PHP dashboard
 
-**This section is automated by `./install-dash.sh`** (task #159): it installs
-php/php-curl when missing, copies the dashboard into the web folder with sane
-modes, hands the folder to the web server user and prints the setup URL -
-without ever touching an existing `config.php`. The section below is what it
-does, by hand.
+**This section is automated by `install.php`, the one-file web installer
+(task #252)**: download the file from the repository, drop it into your web
+root (for example `/var/www/html`), open `http://<pi-ip>/install.php` and
+it fetches the dashboard — a branch or commit of this repo from GitHub
+(`develop` is the default) or an uploaded zip — extracts it into an
+`espdash/` folder next to itself and hands you to the setup page below. It
+runs as the web server user (a plain web request), so the extracted folder
+is born writable by that user: no chown, the one step the old
+`install-dash.sh` needed root for. It never touches an existing
+`config.php` (an install onto an already-configured folder refreshes the
+app files and keeps your login), a successful install deletes the
+installer, and a host that refuses the deletion gets an `install.lock` the
+installer then refuses through. The installer itself needs the PHP zip
+extension (ZipArchive) and, for the GitHub route, curl. The manual route
+below is the fallback when you would rather not use the browser installer.
 
 Requires PHP ≥ 8 with the `curl` extension. On Debian/Raspberry Pi OS:
 
@@ -159,6 +170,13 @@ sudo cp -r php/espdash /var/www/html/espdash
 # temporary file":
 sudo chown www-data:www-data /var/www/html/espdash
 ```
+
+**Updating the dashboard** (a released update of the app files): replace
+the files in the web folder from the new source — by hand (copy the app
+files EXCEPT `config.php`, the same skip list the installer uses) or by
+downloading `install.php` again and running it against the same folder
+(it never touches an existing `config.php`). The relay has its own update
+path: re-run `install-relay.sh`.
 
 Then open `http://<pi-ip>/espdash/setup.php` — the **initial setup page**, the safe-credentials bootstrap. It asks for the
 relay URL, the relay key (checked against the live relay before anything is
@@ -521,7 +539,7 @@ from the first release on.
 | Toggle shows "delivered to 0" | no node online right now — offline nodes catch up the moment they reconnect (desired state is persisted). |
 | OTA never updates | Firmware page shows what the relay serves; node logs show each check. A refused upload means the file is not an ESP image (missing 0xE9 header). |
 | A node keeps rebooting since an update (never stays online; the serial log shows an OTA flash + restart about every minute) | pre-#160-v4 deploys published images that report the sketch's fallback version instead of the served one, so the node re-flashed the staged image at every check — see the version contract in section 5. Recover without touching the node: deploy any image with the current `ota-deploy.sh` (the esp8266 core must be installed for it — see task #206 if `ota-deploy` says the platform is missing); every looping node takes it in one cycle. |
-| A settings save answers with old bounds ("must be an integer between 2000 and 600000") | the relay or the dashboard on your host predates task #191 — re-run `install-relay.sh` / `install-dash.sh` to update them (both keep existing config/data). A node can also serve stale-looking values while it is stuck in the OTA loop above, because each cycle overwrites it with the staged image. |
+| A settings save answers with old bounds ("must be an integer between 2000 and 600000") | the relay or the dashboard on your host predates task #191 — re-run `install-relay.sh` to update the relay; the dashboard: replace its app files by hand (the manual route in section 2) or re-run the `install.php` installer against the same folder — both keep an existing `config.php`. A node can also serve stale-looking values while it is stuck in the OTA loop above, because each cycle overwrites it with the staged image. |
 | Dashboard shows "relay unreachable" | the relay service is not running or `relay_url`/`relay_key` in `config.php` do not match the relay's `config.js`. |
 | `setup.php` says "could not create a temporary file" | the web server cannot write the `espdash` folder — `sudo chown www-data:www-data /var/www/html/espdash` (`www-data` is the Debian/Raspberry Pi OS default; `ps aux | grep php-fpm` shows yours), then reload the page. The page detects this itself and shows the same fix before you fill the form. |
 | The `espnode-setup-…` WiFi does not appear | the node is provisioned (it has completed a first successful WiFi connect, flag stored in flash) and SETUP_MODE is not armed — a provisioned node never auto-opens the setup WiFi. To re-enter setup deliberately: Settings page → "WiFi setup re-entry" ON, power-cycle the node, then join the setup WiFi when it appears (with SETUP_MODE armed the window repeats about every minute until you save or the switch goes OFF — task #160). The serial monitor shows the boot decision. |

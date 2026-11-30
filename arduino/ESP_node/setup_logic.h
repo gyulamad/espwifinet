@@ -38,7 +38,8 @@
 #undef max
 #endif
 #include <cstddef>
-#include <stdint.h>
+#include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -257,13 +258,38 @@ inline bool constantTimeEquals(const std::string& a, const std::string& b) {
 
 // What the HTTP server sends back. The headers are decided here, where they
 // are tested, not in the hardware glue.
+//
+// #253: a LARGE reply (the setup page, the helper script) is carried as
+// `parts` - a list of bounded chunks, each well under SETUP_REPLY_PART_MAX
+// bytes - and `body` stays empty; a small reply keeps using `body` alone.
+// The wire body is the concatenation of body then all parts, either way.
+// The chunks exist so no reply ever needs one contiguous heap block: the
+// core's operator new calls panic() straight away when an allocation fails
+// ("-fno-exceptions" is the sketch default, so there is nothing to catch),
+// and a freshly flashed node's fragmented heap refused exactly such a
+// mid-size block - the reported "Unhandled C++ exception: OOM" boot loop.
 struct HttpReply {
   int status;
   std::string contentType;
   std::string body;
+  std::vector<std::string> parts;
   std::vector<std::pair<std::string, std::string> > headers;
   HttpReply() : status(500), contentType("text/plain; charset=utf-8") {}
 };
+
+// One part's byte cap. Each part is built with a single reserve of its exact
+// bound, so building it costs one allocation; the cap keeps the worst
+// transient of the appends themselves far below the glue's heap-headroom
+// threshold (setup_ap.h answers the static 500 before the form runs when
+// even a part could not fit).
+static const size_t SETUP_REPLY_PART_MAX = 1280;
+
+// The reply's body size on the wire: body + all parts.
+inline size_t replyBodyBytes(const HttpReply& reply) {
+  size_t n = reply.body.size();
+  for (size_t i = 0; i < reply.parts.size(); ++i) n += reply.parts[i].size();
+  return n;
+}
 
 inline const char* setupPageStyle() {
   return "body{font-family:system-ui,sans-serif;margin:0;background:#f3f4f6;color:#111}"
@@ -450,24 +476,80 @@ inline const char* setupFormJavaScript() {
 }
 
 // The /setup.js reply: the script above with the no-store/nosniff pair.
+// #253: the script (~5.7 KB) streams as bounded parts too - one 5.7 KB body
+// block would panic the same fragmented heap right after the page it belongs
+// to finally loaded.
 inline HttpReply setupJavaScriptReply() {
   HttpReply r;
   r.status = 200;
   r.contentType = "text/javascript; charset=utf-8";
-  r.body = setupFormJavaScript();
+  const char* js = setupFormJavaScript();
+  const size_t total = strlen(js);
+  r.parts.reserve(total / SETUP_REPLY_PART_MAX + 1);
+  for (size_t off = 0; off < total; off += SETUP_REPLY_PART_MAX) {
+    const size_t n = (total - off) < SETUP_REPLY_PART_MAX ? (total - off) : SETUP_REPLY_PART_MAX;
+    r.parts.push_back(std::string(js + off, n));
+  }
   r.headers.push_back(std::make_pair("Cache-Control", "no-store"));
   r.headers.push_back(std::make_pair("X-Content-Type-Options", "nosniff"));
   return r;
 }
 
+// The page skeleton's literals, shared by htmlPage (small pages) and
+// setupPartsPage (the form page, streamed as bounded parts, #253).
+static const char PAGE_HEAD[] =
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>";
+static const char PAGE_AFTER_TITLE[] = "</title><style>";
+static const char PAGE_AFTER_STYLE[] = "</style></head><body><main>";
+static const char PAGE_TAIL[] = "</main></body></html>";
+
 inline HttpReply htmlPage(int status, const std::string& title, const std::string& bodyHtml) {
   HttpReply r;
   r.status = status;
   r.contentType = "text/html; charset=utf-8";
-  r.body = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-           "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + htmlEscape(title) +
-           "</title><style>" + setupPageStyle() + "</style></head><body><main>" + bodyHtml + "</main></body></html>";
+  // htmlPage is for SMALL pages only (the restarting note) - the form page
+  // streams as parts (setupPartsPage, #253). The single reserve keeps even
+  // this small page at exactly one allocation: the += growth path would
+  // repeatedly copy everything accumulated so far, with the old block AND
+  // the new one live together.
+  const std::string escTitle = htmlEscape(title);
+  const char* style = setupPageStyle();
+  r.body.reserve((sizeof(PAGE_HEAD) - 1) + escTitle.size() + (sizeof(PAGE_AFTER_TITLE) - 1) +
+                 strlen(style) + (sizeof(PAGE_AFTER_STYLE) - 1) + bodyHtml.size() +
+                 (sizeof(PAGE_TAIL) - 1));
+  r.body += PAGE_HEAD;
+  r.body += escTitle;
+  r.body += PAGE_AFTER_TITLE;
+  r.body += style;
+  r.body += PAGE_AFTER_STYLE;
+  r.body += bodyHtml;
+  r.body += PAGE_TAIL;
   addSecurityHeaders(r, true);
+  return r;
+}
+
+// The form page (and any page that embeds a rendered form) as a parts
+// reply: the skeleton's pieces plus the form's own bounded pieces, in wire
+// order. Byte-for-byte the page htmlPage would have built - just delivered
+// in chunks no bigger than SETUP_REPLY_PART_MAX, so the fragmented heap of
+// a freshly flashed node can hold it (#253).
+inline HttpReply setupPartsPage(int status, const std::string& title,
+                                std::vector<std::string> formParts) {
+  HttpReply r;
+  r.status = status;
+  r.contentType = "text/html; charset=utf-8";
+  addSecurityHeaders(r, true);
+  std::string head;
+  head.reserve((sizeof(PAGE_HEAD) - 1) + 6 * title.size() + (sizeof(PAGE_AFTER_TITLE) - 1));
+  head += PAGE_HEAD;
+  head += htmlEscape(title);
+  head += PAGE_AFTER_TITLE;
+  r.parts.push_back(std::move(head));                        // doctype, head, title, style open
+  r.parts.push_back(std::string(setupPageStyle()));          // the stylesheet, verbatim (~1.1 KB)
+  r.parts.push_back(std::string(PAGE_AFTER_STYLE));          // </style></head><body><main>
+  for (size_t i = 0; i < formParts.size(); ++i) r.parts.push_back(std::move(formParts[i]));
+  r.parts.push_back(std::string(PAGE_TAIL));                 // </main></body></html>
   return r;
 }
 
@@ -645,15 +727,22 @@ inline std::string netRowHtml(int index, const std::string& ssid, bool hasPasswo
          "<button type=\"button\" class=\"rm\">Remove</button></div>";
 }
 
-// The whole form. `submitted` / `errors` are empty on the first visit; after
-// a rejected save they bring the user's (non-secret) input back so nothing
-// has to be typed again. Passwords are never put into the page: a stored one
-// is kept when the box is blank.
-inline std::string renderForm(const std::string& title, const WifiStoreNet* stored, int storedCount,
-                              const std::string& csrfToken, const std::vector<FormField>& submitted,
-                              const std::vector<std::string>& errors,
-                              const RelayConfig& relayPrefill, bool relayHasKey,
-                              const std::string& relayHostBack, const std::string& relayPortBack) {
+// #253: the form streams as bounded pieces. Every piece below is built as
+// its own small string (worst case well under SETUP_REPLY_PART_MAX, each
+// with a single reserve of its measured bound) and the caller ships them in
+// order - the form NEVER exists as one contiguous heap block. The old
+// renderForm built the identical bytes into one growing string: the growth
+// path kept the old block AND the next allocation live together, and a
+// freshly flashed node's fragmented heap refused exactly that (the core's
+// operator new panics on a failed allocation - there is nothing to catch).
+// The piece boundaries carry no wire meaning: the concatenation is the same
+// page as before.
+inline void renderFormParts(std::vector<std::string>& parts, const std::string& title,
+                            const WifiStoreNet* stored, int storedCount,
+                            const std::string& csrfToken, const std::vector<FormField>& submitted,
+                            const std::vector<std::string>& errors,
+                            const RelayConfig& relayPrefill, bool relayHasKey,
+                            const std::string& relayHostBack, const std::string& relayPortBack) {
   // which rows to bring back: what the user submitted, else what is stored
   // (heap, not stack - task #152: 30 rows are ~1.9 KB of the loop task's
   // small stack; the page is rendered from inside the request handler)
@@ -687,33 +776,74 @@ inline std::string renderForm(const std::string& title, const WifiStoreNet* stor
   if (shown < static_cast<int>(WIFI_SETUP_MIN_ROWS)) shown = static_cast<int>(WIFI_SETUP_MIN_ROWS);
   if (shown > WIFI_STORE_MAX_NETS) shown = WIFI_STORE_MAX_NETS;
 
-  std::string h = "<h1>Set up " + htmlEscape(title) + "</h1>";
-  if (!errors.empty()) {
-    h += "<div class=\"box err\" role=\"alert\"><b>Nothing was saved.</b><ul>";
-    for (size_t i = 0; i < errors.size(); ++i) h += "<li>" + htmlEscape(errors[i]) + "</li>";
-    h += "</ul><p class=\"note\">Passwords are never sent back to this page: type again any you entered.</p></div>";
+  // the relay section's shown values (below) are known here too - the piece
+  // reserves count them
+  const std::string hostShown = relayHostBack.empty() ? relayPrefill.host : relayHostBack;
+  const std::string portShown = relayPortBack.empty()
+      ? (relayPrefill.port == 7777 ? std::string() : std::to_string(static_cast<long long>(relayPrefill.port)))
+      : relayPortBack;
+
+  // ── the header piece: <h1>, the error block, the intro note ──
+  {
+    static const char OPEN[] = "<h1>Set up ";
+    static const char CLOSE[] = "</h1>";
+    std::string p;
+    p.reserve((sizeof(OPEN) - 1) + 6 * title.size() + (sizeof(CLOSE) - 1));
+    p += OPEN;
+    p += htmlEscape(title);
+    p += CLOSE;
+    parts.push_back(std::move(p));
   }
-  h += "<p class=\"note\">Choose the WiFi network(s) this node should join - it always connects to the "
-       "strongest of them. Leave the password box blank on a row whose network is already stored: it keeps "
-       "that password. Saving writes the list to the node's flash and restarts it.</p>";
-  h += "<form method=\"post\" action=\"/save\" autocomplete=\"off\"><input type=\"hidden\" name=\"csrf\" value=\"" +
-       htmlEscape(csrfToken) + "\">";
-  h += "<fieldset><legend>WiFi networks</legend>";
+  if (!errors.empty()) {
+    static const char ERR_OPEN[] = "<div class=\"box err\" role=\"alert\"><b>Nothing was saved.</b><ul>";
+    static const char ERR_LI[] = "<li>";
+    static const char ERR_LI_END[] = "</li>";
+    static const char ERR_CLOSE[] =
+        "</ul><p class=\"note\">Passwords are never sent back to this page: type again any you entered.</p></div>";
+    parts.push_back(std::string(ERR_OPEN));
+    for (size_t i = 0; i < errors.size(); ++i) {
+      std::string p;
+      p.reserve((sizeof(ERR_LI) - 1) + 6 * errors[i].size() + (sizeof(ERR_LI_END) - 1));
+      p += ERR_LI;
+      p += htmlEscape(errors[i]);
+      p += ERR_LI_END;
+      parts.push_back(std::move(p));
+    }
+    parts.push_back(std::string(ERR_CLOSE));
+  }
+  {
+    parts.push_back(std::string(
+        "<p class=\"note\">Choose the WiFi network(s) this node should join - it always connects to the "
+        "strongest of them. Leave the password box blank on a row whose network is already stored: it keeps "
+        "that password. Saving writes the list to the node's flash and restarts it.</p>"));
+  }
+  // ── the form frame piece: <form>, the CSRF token, the fieldset legend ──
+  {
+    static const char FORM_OPEN[] =
+        "<form method=\"post\" action=\"/save\" autocomplete=\"off\"><input type=\"hidden\" name=\"csrf\" value=\"";
+    static const char FORM_MID[] = "\"><fieldset><legend>WiFi networks</legend>";
+    std::string p;
+    p.reserve((sizeof(FORM_OPEN) - 1) + 6 * csrfToken.size() + (sizeof(FORM_MID) - 1));
+    p += FORM_OPEN;
+    p += htmlEscape(csrfToken);
+    p += FORM_MID;
+    parts.push_back(std::move(p));
+  }
+  // ── one piece per network row (netRowHtml's own bounded string) ──
   for (int i = 0; i < shown; ++i) {
     const bool have = i < rowCount;
-    h += netRowHtml(i + 1, have ? rows[i].ssid : std::string(),
-                    have && hasPassword[i], have && openRows[i]);
+    parts.push_back(netRowHtml(i + 1, have ? rows[i].ssid : std::string(),
+                               have && hasPassword[i], have && openRows[i]));
   }
   // #138: rows are added and removed in the browser (/setup.js). Without
   // JavaScript the page still offers two extra blank rows, so a plain
   // browser can save up to three networks in one pass.
-  h += "<noscript>";
+  parts.push_back(std::string("<noscript>"));
   for (int i = shown; i < shown + 2 && i < WIFI_STORE_MAX_NETS; ++i) {
-    h += netRowHtml(i + 1, std::string(), false, false);
+    parts.push_back(netRowHtml(i + 1, std::string(), false, false));
   }
-  h += "</noscript>";
-  h += "<div id=\"addwrap\"><button type=\"button\" id=\"addrow\">Add another network</button></div>";
-  h += "</fieldset>";
+  parts.push_back(std::string(
+      "</noscript><div id=\"addwrap\"><button type=\"button\" id=\"addrow\">Add another network</button></div></fieldset>"));
   // #140: the relay section — the node cannot do its job without it, so it
   // is part of the same all-or-nothing save. The key is never echoed; a
   // blank field keeps the stored one. The host/port come back typed after
@@ -723,29 +853,43 @@ inline std::string renderForm(const std::string& title, const WifiStoreNet* stor
   // asks the node to find the relay and fill the address in (the search
   // verifies the relay's signed answer with exactly that key). A factory
   // node is not on any WiFi network yet and says so instead of guessing.
-  h += "<fieldset><legend>Relay (the Pi this node reports to)</legend>";
-  h += "<p class=\"note\">Type the node key first and click out of the box: while the relay address is still "
-       "empty, the node then looks for the relay on the network and fills the address in by itself. The search "
-       "needs the node to be joined to a WiFi network (a node in maintenance setup can; a factory node is not "
-       "on any network yet, so type the address there).</p>";
-  const std::string hostShown = relayHostBack.empty() ? relayPrefill.host : relayHostBack;
-  const std::string portShown = relayPortBack.empty()
-      ? (relayPrefill.port == 7777 ? std::string() : std::to_string(static_cast<long long>(relayPrefill.port)))
-      : relayPortBack;
-  // #171: class="pass" so the browser script attaches a Show/Hide button
-  // here too — the nodeKey is a long hash nobody can proofread blind.
-  h += "<input type=\"password\" class=\"pass\" name=\"r.key\" autocomplete=\"new-password\" placeholder=\"" +
-       std::string(relayHasKey ? "key set - blank keeps it" : "the relay's nodeKey") + "\">"
-       "<input type=\"text\" name=\"r.host\" maxlength=\"64\" value=\"" + htmlEscape(hostShown) +
-       "\" placeholder=\"relay IP or hostname\" autocapitalize=\"off\" autocomplete=\"off\" spellcheck=\"false\">"
-       // #160: the search narrates itself here (looking / found / not found).
-       "<span id=\"findstatus\" class=\"note\"></span>"
-       "<input type=\"text\" name=\"r.port\" maxlength=\"5\" inputmode=\"numeric\" value=\"" + htmlEscape(portShown) +
-       "\" placeholder=\"port (7777 if left blank)\">";
-  h += "</fieldset>";
-  h += "<button type=\"submit\">Save and restart</button></form>";
-  h += "<script src=\"/setup.js\"></script>";
-  return h;
+  {
+    parts.push_back(std::string(
+        "<fieldset><legend>Relay (the Pi this node reports to)</legend>"
+        "<p class=\"note\">Type the node key first and click out of the box: while the relay address is still "
+        "empty, the node then looks for the relay on the network and fills the address in by itself. The search "
+        "needs the node to be joined to a WiFi network (a node in maintenance setup can; a factory node is not "
+        "on any network yet, so type the address there).</p>"));
+  }
+  // hostShown / portShown are computed above. #171: class="pass" so the
+  // browser script attaches a Show/Hide button to the key box too — the
+  // nodeKey is a long hash nobody can proofread blind.
+  {
+    static const char RELAY_OPEN[] =
+        "<input type=\"password\" class=\"pass\" name=\"r.key\" autocomplete=\"new-password\" placeholder=\"";
+    static const char RELAY_MID[] = "\"><input type=\"text\" name=\"r.host\" maxlength=\"64\" value=\"";
+    static const char RELAY_MID2[] =
+        "\" placeholder=\"relay IP or hostname\" autocapitalize=\"off\" autocomplete=\"off\" spellcheck=\"false\">"
+        // #160: the search narrates itself here (looking / found / not found).
+        "<span id=\"findstatus\" class=\"note\"></span>"
+        "<input type=\"text\" name=\"r.port\" maxlength=\"5\" inputmode=\"numeric\" value=\"";
+    static const char RELAY_END[] = "\" placeholder=\"port (7777 if left blank)\">";
+    const char* keyPlaceholder = relayHasKey ? "key set - blank keeps it" : "the relay's nodeKey";
+    std::string p;
+    p.reserve((sizeof(RELAY_OPEN) - 1) + strlen(keyPlaceholder) + (sizeof(RELAY_MID) - 1) +
+              6 * hostShown.size() + (sizeof(RELAY_MID2) - 1) + 6 * portShown.size() +
+              (sizeof(RELAY_END) - 1));
+    p += RELAY_OPEN;
+    p += keyPlaceholder;
+    p += RELAY_MID;
+    p += htmlEscape(hostShown);
+    p += RELAY_MID2;
+    p += htmlEscape(portShown);
+    p += RELAY_END;
+    parts.push_back(std::move(p));
+  }
+  parts.push_back(std::string(
+      "</fieldset><button type=\"submit\">Save and restart</button></form><script src=\"/setup.js\"></script>"));
 }
 
 // ── The request handler ─────────────────────────────────────────────────
@@ -851,9 +995,11 @@ class SetupForm {
 
   HttpReply formPage() {
     if (saved()) return restartingPage("Saved");
-    return htmlPage(200, "Setup", renderForm(title_, stored_, storedCount_, token_,
-                                             std::vector<FormField>(), std::vector<std::string>(),
-                                             relayCur_, !relayCur_.key.empty(), std::string(), std::string()));
+    std::vector<std::string> formParts;
+    renderFormParts(formParts, title_, stored_, storedCount_, token_,
+                    std::vector<FormField>(), std::vector<std::string>(),
+                    relayCur_, !relayCur_.key.empty(), std::string(), std::string());
+    return setupPartsPage(200, "Setup", std::move(formParts));
   }
 
   // The checks every POST starts with. true: `fields` is the parsed form and
@@ -876,10 +1022,12 @@ class SetupForm {
   HttpReply rejected(const std::vector<FormField>& fields, const std::vector<std::string>& errors) {
     const std::string* hostBack = findField(fields, "r.host");
     const std::string* portBack = findField(fields, "r.port");
-    return htmlPage(422, "Setup", renderForm(title_, stored_, storedCount_, token_, fields, errors,
-                                             relayCur_, !relayCur_.key.empty(),
-                                             hostBack ? *hostBack : std::string(),
-                                             portBack ? *portBack : std::string()));
+    std::vector<std::string> formParts;
+    renderFormParts(formParts, title_, stored_, storedCount_, token_, fields, errors,
+                    relayCur_, !relayCur_.key.empty(),
+                    hostBack ? *hostBack : std::string(),
+                    portBack ? *portBack : std::string());
+    return setupPartsPage(422, "Setup", std::move(formParts));
   }
 
   HttpReply save(const std::string& body) {

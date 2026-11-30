@@ -202,13 +202,20 @@ inline bool setupSendableHeader(const std::string& name, const std::string& valu
   return setupSafeHeaderValue(value);
 }
 
-// The whole answer as bytes.
-inline std::string setupFormatReply(const HttpReply& reply) {
+// The reply's header block, ending with the empty line. The glue sends this
+// first and streams the body/parts after it (#253), so a reply never exists
+// as one combined heap block. Content-Length counts everything that will be
+// streamed: body plus all parts (the old setupFormatReply built
+// headers+body into a single string - for the form page that was a second
+// ~4.5 KB copy of the page right after the page itself had just been built,
+// the allocation the freshly flashed node's fragmented heap refused, which
+// is the crash behind task #253).
+inline std::string setupHeaderBlock(const HttpReply& reply) {
   const int status = setupReasonPhrase(reply.status) != NULL ? reply.status : 500;
-  std::string type = setupSafeHeaderValue(reply.contentType) ? reply.contentType : "text/plain";
+  const std::string type = setupSafeHeaderValue(reply.contentType) ? reply.contentType : "text/plain";
   std::string out = "HTTP/1.1 " + std::to_string(status) + " " + setupReasonPhrase(status) + "\r\n";
   out += "Content-Type: " + type + "\r\n";
-  out += "Content-Length: " + std::to_string(reply.body.size()) + "\r\n";
+  out += "Content-Length: " + std::to_string(replyBodyBytes(reply)) + "\r\n";
   out += "Connection: close\r\n";
   for (size_t i = 0; i < reply.headers.size(); ++i) {
     if (setupSendableHeader(reply.headers[i].first, reply.headers[i].second)) {
@@ -216,8 +223,51 @@ inline std::string setupFormatReply(const HttpReply& reply) {
     }
   }
   out += "\r\n";
-  out += reply.body;
   return out;
+}
+
+// The one reply the glue can still send when the request failed BECAUSE the
+// heap is exhausted (#253): static bytes only, not one allocation. The
+// body's length is pinned to the header with a static_assert so the two can
+// never drift apart.
+const char kSetupOomBody[] = "Out of memory - try again.";
+const char kSetupOomReply[] =
+    "HTTP/1.1 500 Internal Server Error\r\n"
+    "Content-Type: text/plain; charset=utf-8\r\n"
+    "Content-Length: 26\r\n"
+    "Connection: close\r\n"
+    "Cache-Control: no-store\r\n"
+    "X-Content-Type-Options: nosniff\r\n"
+    "\r\n"
+    "Out of memory - try again.";
+static_assert(sizeof(kSetupOomBody) - 1 == 26, "Content-Length must match kSetupOomBody");
+
+// #253: the heap headroom the portal demands before it even tries to build
+// a reply. The sketch compiles with -fno-exceptions, and the core's
+// operator new answers a failed allocation by panicking ("Unhandled C++
+// exception: OOM") - there is nothing to catch, so the ONLY safe move is to
+// not attempt allocations that cannot fit. The parts design caps every
+// reply allocation at SETUP_REPLY_PART_MAX bytes; these thresholds sit
+// comfortably above that (one part, its reserve transient, the reply
+// header, the request reader's strings - all together), so a node whose
+// heap is squeezed below them gets the static 500 and STAYS UP instead of
+// boot-looping, and serves again as soon as the heap recovers.
+inline size_t setupMaxFreeBlock() {
+#if defined(ESP32)
+  return ESP.getMaxAllocHeap();
+#else
+  return ESP.getMaxFreeBlockSize();
+#endif
+}
+#ifndef ESPNET_SETUP_MIN_HEAP_BLOCK
+#define ESPNET_SETUP_MIN_HEAP_BLOCK 2048  // one part + its reserve transient + the header block
+#endif
+#ifndef ESPNET_SETUP_MIN_FREE_HEAP
+#define ESPNET_SETUP_MIN_FREE_HEAP 8192   // the parts' total (~4.5 KB) + the reader's strings + slack
+#endif
+inline bool setupHeapTooTight() {
+  return setupMaxFreeBlock() < ESPNET_SETUP_MIN_HEAP_BLOCK ||
+         ESP.getFreeHeap() < ESPNET_SETUP_MIN_FREE_HEAP;
 }
 
 // What the glue itself answers when it refuses a request before the form
@@ -310,7 +360,7 @@ class ArduinoSetupNet : public ISetupNet {
   struct Slot {
     bool used = false;
     uint32_t startMs = 0;
-    size_t bytesIn = 0;  // request bytes received so far (diagnostics, #152)
+    size_t bytesIn = 0;   // request bytes received so far (diagnostics, #152)
     WiFiClient client;
     HttpRequestReader reader;
   };
@@ -407,24 +457,35 @@ class ArduinoSetupNet : public ISetupNet {
       answer(s, redir);
       return;
     }
+    // #253: the heap headroom gate, right before the reply is built. The
+    // sketch compiles with -fno-exceptions and the core's operator new
+    // PANICS on a failed allocation ("Unhandled C++ exception: OOM"), so a
+    // squeezed heap must never see the page's allocations at all: the parts
+    // design caps every reply allocation at SETUP_REPLY_PART_MAX, and the
+    // thresholds above it guarantee even that fits. Below them the request
+    // gets the static 500 (no allocation, no panic) and the node stays up -
+    // the phone retries, and when the heap recovers the page serves.
+    if (setupHeapTooTight()) {
+      SETUP_WARN("slot %d: heap too squeezed for a reply (largest block %u, free %u) - answering 500, the portal stays up",
+                 slotIndex(s), static_cast<unsigned>(setupMaxFreeBlock()),
+                 static_cast<unsigned>(ESP.getFreeHeap()));
+      unsigned stalls = 0;
+      writeRun(s, kSetupOomReply, sizeof(kSetupOomReply) - 1, millis() + ESPNET_SETUP_REPLY_TMO_MS, stalls);
+      release(s);
+      return;
+    }
     answer(s, form_.handle(s.reader.method(), s.reader.target(), s.reader.body()));
   }
 
-  void answer(Slot& s, const HttpReply& reply) {
-    const std::string bytes = setupFormatReply(reply);
+  // One run of reply bytes into the socket, with the #152 retry discipline:
+  // a full send buffer answers write() 0, so keep trying with a yield
+  // between attempts until the shared deadline; a dead client or an expired
+  // deadline stops the run. Returns the bytes this run delivered.
+  size_t writeRun(Slot& s, const char* data, size_t len, uint32_t deadline, unsigned& stalls) {
     size_t sent = 0;
-    unsigned stalls = 0;  // write() answered 0: the send buffer was full
-    // A full send buffer (a phone ACKing slowly, or the radio still draining
-    // the backlog the save's flash writes just caused) makes write() return
-    // 0: keep trying with a yield between attempts instead of counting
-    // instant failures — three back-to-back zero writes happen in
-    // microseconds and would silently drop the reply, which the phone then
-    // waits for forever (#152). The deadline and the connected() checks
-    // bound the loop: a dead or stuck client releases the slot either way.
-    const uint32_t deadline = millis() + ESPNET_SETUP_REPLY_TMO_MS;
-    while (sent < bytes.size()) {
+    while (sent < len) {
       if (!s.client.connected() || static_cast<int32_t>(millis() - deadline) >= 0) break;
-      const size_t k = s.client.write(reinterpret_cast<const uint8_t*>(bytes.data()) + sent, bytes.size() - sent);
+      const size_t k = s.client.write(reinterpret_cast<const uint8_t*>(data) + sent, len - sent);
       if (k == 0) {
         ++stalls;
         yield();  // feeds the watchdog and gives the radio its send slot back
@@ -432,14 +493,33 @@ class ArduinoSetupNet : public ISetupNet {
         sent += k;
       }
     }
+    return sent;
+  }
+
+  void answer(Slot& s, const HttpReply& reply) {
+    // #253: the header block goes first, then the body and every part
+    // streams from where it lives - the reply is never copied into one
+    // combined buffer, so sending costs no allocation beyond the (small)
+    // header block, and no single allocation on this path exceeds a part.
+    // The runs share one deadline, exactly like the old single-buffer write
+    // did (#152).
+    const std::string head = setupHeaderBlock(reply);
+    const uint32_t deadline = millis() + ESPNET_SETUP_REPLY_TMO_MS;
+    unsigned stalls = 0;  // write() answered 0: the send buffer was full
+    size_t sent = writeRun(s, head.data(), head.size(), deadline, stalls);
+    if (!reply.body.empty()) sent += writeRun(s, reply.body.data(), reply.body.size(), deadline, stalls);
+    for (size_t i = 0; i < reply.parts.size(); ++i) {
+      sent += writeRun(s, reply.parts[i].data(), reply.parts[i].size(), deadline, stalls);
+    }
     const unsigned tookMs = static_cast<unsigned>(millis() - (deadline - ESPNET_SETUP_REPLY_TMO_MS));
-    if (sent == bytes.size()) {
+    if (sent == head.size() + replyBodyBytes(reply)) {
       SETUP_INFO("slot %d: reply %d sent, %u/%u byte(s) in %u ms (%u full-buffer stall(s)), free stack %u", slotIndex(s),
-                 reply.status, static_cast<unsigned>(sent), static_cast<unsigned>(bytes.size()), tookMs, stalls,
+                 reply.status, static_cast<unsigned>(sent),
+                 static_cast<unsigned>(head.size() + replyBodyBytes(reply)), tookMs, stalls,
                  static_cast<unsigned>(freeStackBytes()));
     } else {
       SETUP_WARN("slot %d: reply %d NOT delivered, %u/%u byte(s) in %u ms (%s)", slotIndex(s), reply.status,
-                 static_cast<unsigned>(sent), static_cast<unsigned>(bytes.size()), tookMs,
+                 static_cast<unsigned>(sent), static_cast<unsigned>(head.size() + replyBodyBytes(reply)), tookMs,
                  s.client.connected() ? "send deadline" : "peer gone");
     }
     release(s);

@@ -85,7 +85,12 @@ extern Stream Serial;  // the real core's global serial port (the test TU define
 
 class EspStub {
  public:
-  unsigned long getFreeHeap() { return 20000; }
+  // #253: the heap numbers the setup glue's headroom gate reads; the
+  // defaults mirror a healthy node, a test can squeeze them to drive the
+  // static-500 path (the real cores panic instead of failing these).
+  unsigned long testFreeHeap_ = 20000;
+  unsigned long testMaxBlock_ = 20000;
+  unsigned long getFreeHeap() { return testFreeHeap_; }
   void restart() { restarted = true; }
   bool restarted = false;
 #if defined(ESP32)
@@ -97,11 +102,13 @@ class EspStub {
   // refused - keep this split honest (board.h's ESP32 branch must compile
   // against exactly what the real core offers).
   unsigned long long getEfuseMac() { return 0xA1B2C3D4E5F6ULL; }
+  unsigned long getMaxAllocHeap() { return testMaxBlock_; }
 #else // ESP8266
   String getResetReason() { return String("External System"); }
   unsigned getFreeContStack() { return 2500; } // the cont stack's high-water mark (#152)
   unsigned getChipId() { return 0x00A1B2C3; }
   void wdtFeed() {}
+  unsigned long getMaxFreeBlockSize() { return testMaxBlock_; }
 #endif
 };
 // (the test build defines the global `ESP` object itself)

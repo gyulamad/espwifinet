@@ -794,6 +794,15 @@ static std::string saveBody(const std::string& rowFields) {
          "&r.host=192.168.1.10&r.port=7777&r.key=fleet-key-123";
 }
 
+// #253: a page reply streams in bounded parts - a test reads the page the
+// way the wire delivers it: body first, then every part, concatenated. For
+// a small reply (body only) this is just the body.
+static std::string replyBodyText(const espnet::HttpReply& r) {
+  std::string all = r.body;
+  for (size_t i = 0; i < r.parts.size(); ++i) all += r.parts[i];
+  return all;
+}
+
 static void testSetupForm() {
   RamStoreBackend backend;
   espnet::WifiStore store;
@@ -805,29 +814,29 @@ static void testSetupForm() {
   // first visit: the page carries the token, the empty rows, no script
   espnet::HttpReply page = form.handle("GET", "/", "");
   assert(page.status == 200);
-  assert(page.body.find("name=\"csrf\" value=\"" + std::string(kToken) + "\"") != std::string::npos);
-  assert(page.body.find("network name 1") != std::string::npos);
+  assert(replyBodyText(page).find("name=\"csrf\" value=\"" + std::string(kToken) + "\"") != std::string::npos);
+  assert(replyBodyText(page).find("network name 1") != std::string::npos);
   // #138: one row by default; the page references the same-origin script
   // (no inline script, no handler attributes) and offers the Add/Remove UI
-  assert(page.body.find("<script src=\"/setup.js\"></script>") != std::string::npos);
-  assert(page.body.find("id=\"addrow\"") != std::string::npos);
-  assert(page.body.find("class=\"rm\"") != std::string::npos);
-  assert(page.body.find("<noscript>") != std::string::npos); // the no-JS fallback rows
+  assert(replyBodyText(page).find("<script src=\"/setup.js\"></script>") != std::string::npos);
+  assert(replyBodyText(page).find("id=\"addrow\"") != std::string::npos);
+  assert(replyBodyText(page).find("class=\"rm\"") != std::string::npos);
+  assert(replyBodyText(page).find("<noscript>") != std::string::npos); // the no-JS fallback rows
   // #140: the relay section is on the page; the key is never echoed
-  assert(page.body.find("Relay (the Pi this node reports to)") != std::string::npos);
-  assert(page.body.find("name=\"r.host\"") != std::string::npos);
-  assert(page.body.find("name=\"r.key\"") != std::string::npos);
+  assert(replyBodyText(page).find("Relay (the Pi this node reports to)") != std::string::npos);
+  assert(replyBodyText(page).find("name=\"r.host\"") != std::string::npos);
+  assert(replyBodyText(page).find("name=\"r.key\"") != std::string::npos);
   // #171: the inputs carry classes (the script selects by class, not by
   // type — a Show button flips the type at runtime), and the Show/Hide
   // buttons themselves are created BY the script, so the static page and a
   // no-JavaScript browser show exactly the form it always did
-  assert(page.body.find("class=\"ssid\"") != std::string::npos);
-  assert(page.body.find("class=\"pass\"") != std::string::npos);
-  assert(page.body.find("class=\"open\"") != std::string::npos);
-  assert(page.body.find("type=\"password\" class=\"pass\" name=\"r.key\"") != std::string::npos);
-  assert(page.body.find("class=\"showpw\"") == std::string::npos); // no static toggle button (the CSS style may mention it)
-  assert(page.body.find("onclick=") == std::string::npos);
-  assert(page.body.find("<script>") == std::string::npos);   // nothing inline
+  assert(replyBodyText(page).find("class=\"ssid\"") != std::string::npos);
+  assert(replyBodyText(page).find("class=\"pass\"") != std::string::npos);
+  assert(replyBodyText(page).find("class=\"open\"") != std::string::npos);
+  assert(replyBodyText(page).find("type=\"password\" class=\"pass\" name=\"r.key\"") != std::string::npos);
+  assert(replyBodyText(page).find("class=\"showpw\"") == std::string::npos); // no static toggle button (the CSS style may mention it)
+  assert(replyBodyText(page).find("onclick=") == std::string::npos);
+  assert(replyBodyText(page).find("<script>") == std::string::npos);   // nothing inline
   bool hasCsp = false;
   for (size_t i = 0; i < page.headers.size(); ++i) {
     if (page.headers[i].first == "Content-Security-Policy") hasCsp = true;
@@ -839,26 +848,26 @@ static void testSetupForm() {
   espnet::HttpReply js = form.handle("GET", "/setup.js", "");
   assert(js.status == 200);
   assert(js.contentType == "text/javascript; charset=utf-8");
-  assert(js.body.find("renumber") != std::string::npos);
-  assert(js.body.find("'w.ssid.' + n") != std::string::npos);
-  assert(js.body.find("rows.length >= 30") != std::string::npos);
+  assert(replyBodyText(js).find("renumber") != std::string::npos);
+  assert(replyBodyText(js).find("'w.ssid.' + n") != std::string::npos);
+  assert(replyBodyText(js).find("rows.length >= 30") != std::string::npos);
   // #171: the Show/Hide toggle rides the same same-origin script
-  assert(js.body.find("input[type=password]") != std::string::npos); // buttons attach to every password box
-  assert(js.body.find(".showpw") != std::string::npos);
-  assert(js.body.find("aria-pressed") != std::string::npos);
-  assert(js.body.find("input.type === 'password'") != std::string::npos); // the flip
-  assert(js.body.find("input.ssid") != std::string::npos &&
-         js.body.find("input.pass") != std::string::npos &&
-         js.body.find("input.open") != std::string::npos); // class-based renumber
-  assert(js.body.find("input[type=text]") == std::string::npos); // no type-based selector left
-  assert(js.body.find("resetToggle") != std::string::npos); // an added row starts hidden again
+  assert(replyBodyText(js).find("input[type=password]") != std::string::npos); // buttons attach to every password box
+  assert(replyBodyText(js).find(".showpw") != std::string::npos);
+  assert(replyBodyText(js).find("aria-pressed") != std::string::npos);
+  assert(replyBodyText(js).find("input.type === 'password'") != std::string::npos); // the flip
+  assert(replyBodyText(js).find("input.ssid") != std::string::npos &&
+         replyBodyText(js).find("input.pass") != std::string::npos &&
+         replyBodyText(js).find("input.open") != std::string::npos); // class-based renumber
+  assert(replyBodyText(js).find("input[type=text]") == std::string::npos); // no type-based selector left
+  assert(replyBodyText(js).find("resetToggle") != std::string::npos); // an added row starts hidden again
   // #177: the clone's Show button must be RE-BOUND in the Add handler —
   // cloneNode(true) copies the wrapper and the button but never the
   // addEventListener listener, so only the re-bind call makes an added row
   // toggleable. (The behavioral proof lives in tests/js/test_setup_form.js,
   // which drives the real extracted script against a DOM stub.)
-  assert(js.body.find("function bindToggle") != std::string::npos);
-  assert(js.body.find("bindToggle(pw,") != std::string::npos); // the clone re-bind, not only the load-time bind
+  assert(replyBodyText(js).find("function bindToggle") != std::string::npos);
+  assert(replyBodyText(js).find("bindToggle(pw,") != std::string::npos); // the clone re-bind, not only the load-time bind
   bool jsHeaders = false;
   for (size_t i = 0; i < js.headers.size(); ++i) {
     if (js.headers[i].first == "Cache-Control" && js.headers[i].second == "no-store") jsHeaders = true;
@@ -880,13 +889,13 @@ static void testSetupForm() {
   // flash regions)
   r = form.handle("POST", "/save", std::string("csrf=") + kToken + "&w.ssid.1=Home&w.pass.1=abcdefgh");
   assert(r.status == 422);
-  assert(r.body.find("Relay address") != std::string::npos);
+  assert(replyBodyText(r).find("Relay address") != std::string::npos);
   assert(backend.blank_);
 
   // a valid save: all-or-nothing, BOTH stores are written, the node restarts
   r = form.handle("POST", "/save", saveBody("w.ssid.1=Home&w.pass.1=abcdefgh"));
   assert(r.status == 200);
-  assert(r.body.find("restarting") != std::string::npos);
+  assert(replyBodyText(r).find("restarting") != std::string::npos);
   assert(form.saved());
   assert(store.load(stored, espnet::WIFI_STORE_MAX_NETS) == 1);
   assert(stored[0].ssid == "Home" && stored[0].pass == "abcdefgh");
@@ -899,7 +908,7 @@ static void testSetupForm() {
   // turns into the restarting notice
   assert(form.handle("POST", "/save", saveBody("w.ssid.1=x&w.pass.1=abcdefgh")).status == 409);
   assert(form.handle("GET", "/", "").status == 200);
-  assert(form.handle("GET", "/", "").body.find("restarting") != std::string::npos);
+  assert(replyBodyText(form.handle("GET", "/", "")).find("restarting") != std::string::npos);
 
   // a second form on a fresh store: validation paths
   RamStoreBackend backend2;
@@ -911,8 +920,8 @@ static void testSetupForm() {
   // a name without a password is refused, nothing stored, input brought back
   r = form2.handle("POST", "/save", saveBody("w.ssid.1=Home"));
   assert(r.status == 422);
-  assert(r.body.find("type its password") != std::string::npos);
-  assert(r.body.find("value=\"Home\"") != std::string::npos); // the name is preserved
+  assert(replyBodyText(r).find("type its password") != std::string::npos);
+  assert(replyBodyText(r).find("value=\"Home\"") != std::string::npos); // the name is preserved
   assert(backend2.blank_);
   // open network and a typed password are mutually exclusive
   assert(form2.handle("POST", "/save", saveBody("w.ssid.1=Home&w.pass.1=abcdefgh&w.open.1=1")).status == 422);
@@ -921,7 +930,7 @@ static void testSetupForm() {
   // a password without a name is called out
   r = form2.handle("POST", "/save", saveBody("w.pass.1=abcdefgh"));
   assert(r.status == 422);
-  assert(r.body.find("network name is empty") != std::string::npos);
+  assert(replyBodyText(r).find("network name is empty") != std::string::npos);
   // no row at all: the node would have nothing to join with
   assert(form2.handle("POST", "/save", saveBody("")).status == 422);
   assert(backend2.blank_);
@@ -943,9 +952,9 @@ static void testSetupForm() {
   RamStoreBackend rbe_form3; espnet::RelayConfigStore rs_form3; rs_form3.begin(&rbe_form3);
   espnet::SetupForm form3("espnode-setup-112233", store3, existing, 1, rs_form3, espnet::RelayConfig(), kToken);;
   espnet::HttpReply page3 = form3.handle("GET", "/", "");
-  assert(page3.body.find("value=\"Home\"") != std::string::npos);
-  assert(page3.body.find("blank keeps it") != std::string::npos);
-  assert(page3.body.find("secret12") == std::string::npos); // the password is never echoed
+  assert(replyBodyText(page3).find("value=\"Home\"") != std::string::npos);
+  assert(replyBodyText(page3).find("blank keeps it") != std::string::npos);
+  assert(replyBodyText(page3).find("secret12") == std::string::npos); // the password is never echoed
   assert(form3.handle("POST", "/save", saveBody("w.ssid.1=Home&w.ssid.2=Cafe&w.open.2=1")).status == 200);
   assert(store3.load(stored, espnet::WIFI_STORE_MAX_NETS) == 2);
   assert(stored[0].ssid == "Home" && stored[0].pass == "secret12"); // kept
@@ -962,8 +971,8 @@ static void testSetupForm() {
   RamStoreBackend rbe_form4; espnet::RelayConfigStore rs_form4; rs_form4.begin(&rbe_form4);
   espnet::SetupForm form4("espnode-setup-445566", store4, evil, 1, rs_form4, espnet::RelayConfig(), kToken);;
   espnet::HttpReply page4 = form4.handle("GET", "/", "");
-  assert(page4.body.find("<img") == std::string::npos);
-  assert(page4.body.find("&lt;img") != std::string::npos);
+  assert(replyBodyText(page4).find("<img") == std::string::npos);
+  assert(replyBodyText(page4).find("&lt;img") != std::string::npos);
 
   // strict parsing and the caps
   RamStoreBackend rbe_form5; espnet::RelayConfigStore rs_form5; rs_form5.begin(&rbe_form5);
@@ -1038,7 +1047,7 @@ static void testSetupForm() {
   std::string body31 = saveBody(body30) + "&w.ssid.31=extra&w.pass.31=abcdefgh";
   espnet::HttpReply capRefused = capForm2.handle("POST", "/save", body31);
   assert(capRefused.status == 422); // the refused save re-renders the form with the errors
-  assert(capRefused.body.find("up to 30 WiFi networks") != std::string::npos);
+  assert(replyBodyText(capRefused).find("up to 30 WiFi networks") != std::string::npos);
   assert(capStore2.load(stored, espnet::WIFI_STORE_MAX_NETS) == 0); // nothing was stored
 }
 
@@ -1136,8 +1145,8 @@ static void testRegionScratchAndFullSave() {
                          espnet::RelayConfig(), kToken);
   espnet::HttpReply page = full.handle("GET", "/", "");
   assert(page.status == 200);
-  assert(page.body.find("name=\"w.ssid.30\"") != std::string::npos);
-  assert(page.body.find("name=\"w.ssid.31\"") == std::string::npos);
+  assert(replyBodyText(page).find("name=\"w.ssid.30\"") != std::string::npos);
+  assert(replyBodyText(page).find("name=\"w.ssid.31\"") == std::string::npos);
 }
 
 static void testSetupSaveNarration() {
@@ -1169,7 +1178,7 @@ static void testSetupSaveNarration() {
   espnet::HttpReply failed = form.handle("POST", "/save", saveBody("w.ssid.1=Home&w.pass.1=hunter2hunter2"));
   assert(failed.status == 500);
   assert(log.has("save: FAILED - the WiFi list could not be written to flash (the flash write did not persist)"));
-  assert(failed.body.find("Could not write the credentials to flash (the flash write did not persist)") !=
+  assert(replyBodyText(failed).find("Could not write the credentials to flash (the flash write did not persist)") !=
          std::string::npos);
   assert(backend.blank_); // the failed write changed nothing
   backend.failWrite_ = false;
@@ -1177,17 +1186,17 @@ static void testSetupSaveNarration() {
   failed = form.handle("POST", "/save", saveBody("w.ssid.1=Home&w.pass.1=hunter2hunter2"));
   assert(failed.status == 500);
   assert(log.has("save: FAILED - the relay configuration could not be written to flash (the flash write did not persist)"));
-  assert(failed.body.find("Could not write the relay configuration to flash (the flash write did not persist)") !=
+  assert(replyBodyText(failed).find("Could not write the relay configuration to flash (the flash write did not persist)") !=
          std::string::npos);
-  assert(failed.body.find("the WiFi list was saved") != std::string::npos);
+  assert(replyBodyText(failed).find("the WiFi list was saved") != std::string::npos);
   relayBackend.failWrite_ = false;
   // the partial failure STORED the WiFi list: the retry's form shows the
   // stored rows ("blank keeps it"), so the password does not have to be
   // typed again (#171 — the form used to keep its stale factory snapshot)
   espnet::HttpReply retry = form.handle("GET", "/", "");
-  assert(retry.body.find("value=\"Home\"") != std::string::npos);
-  assert(retry.body.find("password set - blank keeps it") != std::string::npos);
-  assert(retry.body.find("hunter2hunter2") == std::string::npos); // still never echoed
+  assert(replyBodyText(retry).find("value=\"Home\"") != std::string::npos);
+  assert(replyBodyText(retry).find("password set - blank keeps it") != std::string::npos);
+  assert(replyBodyText(retry).find("hunter2hunter2") == std::string::npos); // still never echoed
   // and a retry save can leave the password box blank on the stored row:
   // the good save walks every stage in order (the stored password is kept)
   assert(form.handle("POST", "/save", saveBody("w.ssid.1=Home")).status == 200);
@@ -1629,6 +1638,269 @@ static void testSketchBootsIntoJoinAfterSave() {
   EEPROM = EEPROMClass();
 }
 
+// ── task #253: the setup portal died in a boot loop on a freshly flashed
+// node - "Unhandled C++ exception: OOM" right after "GET /". The heap work
+// that killed it: the page was built through allocating temporaries and the
+// reply formatter then made a SECOND full copy of it (headers+body, the
+// ~4.5 KB allocation the fragmented heap refused). Three pins hold the fix:
+// the wire format is byte-identical to the old single-buffer formatter, the
+// rendered form always fits the reserve renderForm made before its first
+// append, and the portal degrades to the static 500 instead of dying when
+// anything under a request throws. ──
+
+// the old one-buffer formatter, reimplemented here from the #135 framing
+// rules so the pin is independent of the production code (the Content-Length
+// counts everything streamed: body plus all parts, the #253 rule)
+static std::string setupOldFullReply(const espnet::HttpReply& reply) {
+  const int status = espnet::setupReasonPhrase(reply.status) != NULL ? reply.status : 500;
+  const std::string type =
+      espnet::setupSafeHeaderValue(reply.contentType) ? reply.contentType : "text/plain";
+  std::string out = "HTTP/1.1 " + std::to_string(status) + " " + espnet::setupReasonPhrase(status) + "\r\n";
+  out += "Content-Type: " + type + "\r\n";
+  out += "Content-Length: " + std::to_string(espnet::replyBodyBytes(reply)) + "\r\n";
+  out += "Connection: close\r\n";
+  for (size_t i = 0; i < reply.headers.size(); ++i) {
+    if (espnet::setupSendableHeader(reply.headers[i].first, reply.headers[i].second)) {
+      out += reply.headers[i].first + ": " + reply.headers[i].second + "\r\n";
+    }
+  }
+  out += "\r\n";
+  out += reply.body;
+  for (size_t i = 0; i < reply.parts.size(); ++i) out += reply.parts[i];
+  return out;
+}
+
+static void testSetupWireFormatUnchanged() {
+  // a 200 HTML reply with the security headers, a custom header, and four
+  // that the framing must drop (a second Content-Type, a Transfer-Encoding,
+  // a control byte in the name, an over-long value)
+  espnet::HttpReply r;
+  r.status = 200;
+  r.contentType = "text/html; charset=utf-8";
+  r.body = "<!doctype html><html><body>page</body></html>";
+  r.headers.push_back(std::make_pair("Cache-Control", "no-store"));
+  r.headers.push_back(std::make_pair("X-Test-Header", "safe-value"));
+  r.headers.push_back(std::make_pair("Content-Type", "text/evil"));
+  r.headers.push_back(std::make_pair("Transfer-Encoding", "chunked"));
+  r.headers.push_back(std::make_pair("X-Bad\nName", "value"));
+  r.headers.push_back(std::make_pair("X-Long-Value", std::string(600, 'x')));
+  assert(espnet::setupHeaderBlock(r) + r.body == setupOldFullReply(r));
+
+  // a 302 with Location and a small body
+  espnet::HttpReply redir;
+  redir.status = 302;
+  redir.body = "Redirecting";
+  redir.headers.push_back(std::make_pair("Location", "http://192.168.4.1/"));
+  assert(espnet::setupHeaderBlock(redir) + redir.body == setupOldFullReply(redir));
+
+  // a 405 with Allow
+  espnet::HttpReply na = espnet::textReply(405, "Method not allowed");
+  na.headers.push_back(std::make_pair("Allow", "POST"));
+  assert(espnet::setupHeaderBlock(na) + na.body == setupOldFullReply(na));
+
+  // an unknown status number still renders the 500 phrase, as before
+  espnet::HttpReply weird;
+  weird.status = 599;
+  weird.body = "x";
+  assert(espnet::setupHeaderBlock(weird).rfind("HTTP/1.1 500 Internal Server Error\r\n", 0) == 0);
+  assert(espnet::setupHeaderBlock(weird) + weird.body == setupOldFullReply(weird));
+
+  // a parts reply (#253): Content-Length spans body + every part, and the
+  // stream is the concatenation in order
+  espnet::HttpReply chunked;
+  chunked.status = 200;
+  chunked.parts.push_back("first-chunk-");
+  chunked.parts.push_back("second-chunk");
+  chunked.headers.push_back(std::make_pair("Cache-Control", "no-store"));
+  assert(espnet::setupHeaderBlock(chunked).find("Content-Length: 24\r\n") != std::string::npos);
+  assert(espnet::setupHeaderBlock(chunked) + "first-chunk-" + "second-chunk" == setupOldFullReply(chunked));
+}
+
+// #253: the form page streams in bounded parts. The pins:
+//  1. no part ever exceeds SETUP_REPLY_PART_MAX - that is the guarantee the
+//     heap-headroom gate leans on (no reply allocation bigger than a part);
+//  2. the concatenation is byte-for-byte the page the old one-string
+//     renderForm built - the wire format does not change with the delivery.
+//     The exact byte totals below were measured on the pre-fix tree (the
+//     same literals, concatenated); if a literal changes, these pins break
+//     loudly instead of silently reshaping the page.
+static void testSetupFormPageBudget() {
+  espnet::WifiStoreNet stored[espnet::WIFI_STORE_MAX_NETS];
+  espnet::RelayConfig relay;
+  const std::vector<espnet::FormField> none;
+  const std::vector<std::string> noerr;
+  const std::string token(32, 'a');
+  const std::string tail = "</main></body></html>";
+
+  size_t total = 0;  // asserts every piece stays within the part cap
+  auto bounded = [&total, &tail](const espnet::HttpReply& page, size_t expectPageBytes) {
+    assert(page.body.empty());                 // a parts reply carries no body
+    total = 0;
+    for (size_t i = 0; i < page.parts.size(); ++i) {
+      assert(page.parts[i].size() <= espnet::SETUP_REPLY_PART_MAX);
+      total += page.parts[i].size();
+    }
+    assert(total == expectPageBytes);          // byte-for-byte the old page
+    assert(replyBodyText(page).rfind("<!doctype html>", 0) == 0);
+    assert(replyBodyText(page).rfind(tail) == replyBodyText(page).size() - tail.size());
+    assert(replyBodyText(page).find("</style></head><body><main>") != std::string::npos);
+  };
+
+  // the factory page: 0 stored rows -> 1 shown row + 2 noscript rows
+  {
+    std::vector<std::string> fp;
+    espnet::renderFormParts(fp, "esp-00D501B2", stored, 0, token, none, noerr,
+                            relay, false, std::string(), std::string());
+    bounded(espnet::setupPartsPage(200, "Setup", std::move(fp)), 3970);
+  }
+
+  // a rejected save: one error, one submitted row, host/port brought back
+  {
+    std::vector<espnet::FormField> fields;
+    espnet::FormField ssid;
+    ssid.name = "w.ssid.1";
+    ssid.value = "Home";
+    fields.push_back(ssid);
+    espnet::FormField host;
+    host.name = "r.host";
+    host.value = "192.168.1.135";
+    fields.push_back(host);
+    std::vector<std::string> errors;
+    errors.push_back("WiFi network 1: type its password, or tick \"open network\"");
+    std::vector<std::string> fp;
+    espnet::renderFormParts(fp, "esp-00D501B2", stored, 0, token, fields, errors,
+                            relay, false, "192.168.1.135", "7777");
+    bounded(espnet::setupPartsPage(422, "Setup", std::move(fp)), 4656);
+  }
+
+  // the worst case: 30 stored rows with 32-character SSIDs full of escapes
+  {
+    espnet::WifiStoreNet many[espnet::WIFI_STORE_MAX_NETS];
+    for (int i = 0; i < espnet::WIFI_STORE_MAX_NETS; ++i) {
+      many[i].ssid = std::string(32, '&');
+      many[i].pass = "abcdefgh";
+    }
+    relay.host = "some-relay-hostname-with-64-characters-aaaaaaaaaaaaaaaaaaaaaa.net";
+    relay.port = 65535;
+    relay.key = "k";
+    std::vector<std::string> fp;
+    espnet::renderFormParts(fp, "esp-00D501B2", many, espnet::WIFI_STORE_MAX_NETS,
+                            token, none, noerr, relay, true, std::string(), std::string());
+    bounded(espnet::setupPartsPage(200, "Setup", std::move(fp)), 21007);
+  }
+
+  // the helper script streams in chunks too, and the bytes are unchanged
+  {
+    const espnet::HttpReply js = espnet::setupJavaScriptReply();
+    assert(js.body.empty());
+    for (size_t i = 0; i < js.parts.size(); ++i) assert(js.parts[i].size() <= espnet::SETUP_REPLY_PART_MAX);
+    assert(replyBodyText(js).size() == 5685);
+    assert(replyBodyText(js).rfind("(function()", 0) == 0);
+  }
+}
+
+static void testSetupPortalStreamsAndSurvives() {
+  // the factory ritual, as the other sketch tests leave the globals
+  EEPROM = EEPROMClass();
+  portal.stop();
+  portalActive = false;
+  portalClosedMs = 0;
+  provisionedDone = false;
+  effectiveCount = 0;
+  storedCount = 0;
+  relayConfigured = false;
+  ESP.restarted = false;
+  WiFi.wifiStatus = WL_DISCONNECTED;
+  Stream::serialOut.clear();
+  WiFiServer::clearClients();
+  WiFiClient::resetLastSent();
+
+  setup();  // factory: the setup WiFi opens, unbounded window
+  assert(portalActive);
+  // the session's first step only OPENS the access point (stepStart); from
+  // the second step on it polls the sockets. Run one loop here, then drain
+  // the queued remote-log frames (the sketch flushes them through a stub
+  // client every loop) so the shared write sink holds ONLY the portal's
+  // reply from this point on.
+  loop();
+  flushLogs();
+  WiFiClient::resetLastSent();
+
+  // 1) GET / streams the header block and the page body, framed exactly as
+  //    the old one-buffer formatter framed it
+  {
+    WiFiClient c;
+    c.feed("GET / HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n");
+    WiFiServer::feedClient(c);
+    loop();
+    const std::string& sent = WiFiClient::lastSent();
+    assert(sent.rfind("HTTP/1.1 200 OK\r\n", 0) == 0);
+    assert(sent.find("\r\nContent-Type: text/html; charset=utf-8\r\n") != std::string::npos);
+    assert(sent.find("\r\nConnection: close\r\n") != std::string::npos);
+    assert(sent.find("\r\nContent-Security-Policy: default-src 'none'") != std::string::npos);
+    const size_t split = sent.find("\r\n\r\n") + 4;
+    assert(sent.find("\r\nContent-Length: " + std::to_string(sent.size() - split) + "\r\n") != std::string::npos);
+    assert(sent.compare(split, 15, "<!doctype html>") == 0);  // the body is the page, and only the page
+    const std::string tail = "</main></body></html>";
+    assert(sent.rfind(tail) == sent.size() - tail.size());
+    assert(!ESP.restarted);
+    assert(portalActive);
+  }
+
+  // 2) the heap is squeezed below the headroom gate: the static 500 goes
+  //    out and NOTHING else is allocated (the sketch builds with
+  //    -fno-exceptions and the core's operator new PANICS on a failed
+  //    allocation - the pre-fix code died exactly there, into the #253
+  //    boot loop). The slot is released and the portal keeps serving.
+  {
+    WiFiClient::resetLastSent();
+    Stream::serialOut.clear();
+    flushLogs();
+    WiFiClient::resetLastSent();
+    ESP.testFreeHeap_ = 6000;   // below ESPNET_SETUP_MIN_FREE_HEAP
+    ESP.testMaxBlock_ = 1024;   // below ESPNET_SETUP_MIN_HEAP_BLOCK
+    WiFiClient c;
+    c.feed("GET / HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n");
+    WiFiServer::feedClient(c);
+    loop();
+    const std::string& sent = WiFiClient::lastSent();
+    assert(sent.rfind("HTTP/1.1 500 Internal Server Error\r\n", 0) == 0);
+    assert(sent.find("\r\nContent-Length: 26\r\n") != std::string::npos);
+    assert(sent.find("\r\n\r\nOut of memory - try again.") != std::string::npos);
+    assert(Stream::serialOut.find("heap too squeezed") != std::string::npos);
+    assert(!ESP.restarted);
+    assert(portalActive);
+    ESP.testFreeHeap_ = 20000;
+    ESP.testMaxBlock_ = 20000;
+  }
+
+  // 3) the session kept serving once the heap recovered: the next request
+  //    gets the full answer (the helper script, streamed in parts)
+  {
+    WiFiClient::resetLastSent();
+    flushLogs();
+    WiFiClient::resetLastSent();
+    WiFiClient c;
+    c.feed("GET /setup.js HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n");
+    WiFiServer::feedClient(c);
+    loop();
+    const std::string& sent = WiFiClient::lastSent();
+    assert(sent.rfind("HTTP/1.1 200 OK\r\n", 0) == 0);
+    const size_t split = sent.find("\r\n\r\n") + 4;
+    assert(sent.compare(split, 10, "(function(") == 0);
+    assert(sent.find("\r\nContent-Length: " + std::to_string(sent.size() - split) + "\r\n") != std::string::npos);
+    assert(!ESP.restarted);
+    assert(portalActive);
+  }
+
+  portal.stop();
+  portalActive = false;
+  WiFi.wifiStatus = WL_CONNECTED;
+  WiFiServer::clearClients();
+  WiFiClient::resetLastSent();
+  EEPROM = EEPROMClass();
+}
+
 // ── task #152: both flash regions survive a restart (the REAL boot sequence
 // over the stub EEPROM that behaves like each core). On the ESP32 the
 // EEPROM is one NVS blob and begin(size) resizes it: the sketch used to call
@@ -1722,13 +1994,13 @@ static void testSetupFindRelay() {
   // (before the address input), with the hint that explains the autofill
   espnet::HttpReply page = form.handle("GET", "/", "");
   assert(page.status == 200);
-  const size_t keyPos = page.body.find("name=\"r.key\"");
-  const size_t hostPos = page.body.find("name=\"r.host\"");
+  const size_t keyPos = replyBodyText(page).find("name=\"r.key\"");
+  const size_t hostPos = replyBodyText(page).find("name=\"r.host\"");
   assert(keyPos != std::string::npos && hostPos != std::string::npos && keyPos < hostPos);
-  assert(page.body.find("id=\"findstatus\"") != std::string::npos);
-  assert(page.body.find("Type the node key first") != std::string::npos);
-  assert(page.body.find("name=\"r.port\"") != std::string::npos);
-  bool hostAfterStatus = page.body.find("id=\"findstatus\"") < page.body.find("name=\"r.port\"");
+  assert(replyBodyText(page).find("id=\"findstatus\"") != std::string::npos);
+  assert(replyBodyText(page).find("Type the node key first") != std::string::npos);
+  assert(replyBodyText(page).find("name=\"r.port\"") != std::string::npos);
+  bool hostAfterStatus = replyBodyText(page).find("id=\"findstatus\"") < replyBodyText(page).find("name=\"r.port\"");
   assert(hostAfterStatus);   // the search narrates between the address and the port
   // the CSP gained connect-src 'self' — default-src 'none' alone would block
   // the form's one same-origin fetch
@@ -1749,8 +2021,8 @@ static void testSetupFindRelay() {
   // so in the operator's words
   espnet::HttpReply r = form.handle("POST", "/find-relay", std::string("csrf=") + kToken + "&r.key=");
   assert(r.status == 200 && r.contentType == "application/json; charset=utf-8");
-  assert(r.body.find("\"ok\":false") != std::string::npos);
-  assert(r.body.find("Type the node key first") != std::string::npos);
+  assert(replyBodyText(r).find("\"ok\":false") != std::string::npos);
+  assert(replyBodyText(r).find("Type the node key first") != std::string::npos);
   bool jsonHeaders = false;
   for (size_t i = 0; i < r.headers.size(); ++i) {
     if (r.headers[i].first == "Cache-Control" && r.headers[i].second == "no-store") jsonHeaders = true;
@@ -1761,8 +2033,8 @@ static void testSetupFindRelay() {
   // not a 500
   r = form.handle("POST", "/find-relay", std::string("csrf=") + kToken + "&r.key=some-fleet-key");
   assert(r.status == 200);
-  assert(r.body.find("\"ok\":false") != std::string::npos);
-  assert(r.body.find("no relay search available") != std::string::npos);
+  assert(replyBodyText(r).find("\"ok\":false") != std::string::npos);
+  assert(replyBodyText(r).find("no relay search available") != std::string::npos);
   assert(log.lines.back().find("some-fleet-key") == std::string::npos); // the key is never narrated
 
   // the found path: the finder gets the typed key, the answer carries the
@@ -1773,7 +2045,7 @@ static void testSetupFindRelay() {
   r = form.handle("POST", "/find-relay", std::string("csrf=") + kToken + "&r.key=some-fleet-key");
   assert(r.status == 200);
   assert(finder.seenKey == "some-fleet-key");
-  assert(r.body.find("{\"ok\":true,\"host\":\"192.168.1.77\"}") != std::string::npos);
+  assert(replyBodyText(r).find("{\"ok\":true,\"host\":\"192.168.1.77\"}") != std::string::npos);
   assert(log.has("find-relay: probe started"));
   assert(log.has("find-relay: a relay answered from 192.168.1.77"));
   assert(log.lines.back().find("some-fleet-key") == std::string::npos);
@@ -1784,15 +2056,15 @@ static void testSetupFindRelay() {
   finder.next.error = "No relay answered on this network (it is off, or UDP discovery is blocked on it).";
   r = form.handle("POST", "/find-relay", std::string("csrf=") + kToken + "&r.key=some-fleet-key");
   assert(r.status == 200);
-  assert(r.body.find("\"ok\":false") != std::string::npos);
-  assert(r.body.find("No relay answered on this network") != std::string::npos);
+  assert(replyBodyText(r).find("\"ok\":false") != std::string::npos);
+  assert(replyBodyText(r).find("No relay answered on this network") != std::string::npos);
   assert(log.has("find-relay: no relay answered"));
 
   // a hostile error string arrives JSON-escaped (the contract holds whatever
   // the finder says)
   finder.next.error = "weird \"quote\" and \\ backslash";
   r = form.handle("POST", "/find-relay", std::string("csrf=") + kToken + "&r.key=some-fleet-key");
-  assert(r.body.find("weird \\\"quote\\\" and \\\\ backslash") != std::string::npos);
+  assert(replyBodyText(r).find("weird \\\"quote\\\" and \\\\ backslash") != std::string::npos);
 
   // after a save the whole portal is done: the probe is refused like /save
   RamStoreBackend be_save2;
@@ -1854,6 +2126,12 @@ int main() {
   printf("PASS sketch compiles\n");
   testSketchBootsIntoJoinAfterSave();
   printf("PASS saved node boots into the normal flow\n");
+  testSetupWireFormatUnchanged();
+  printf("PASS setup wire format unchanged (#253)\n");
+  testSetupFormPageBudget();
+  printf("PASS setup form page budget (#253)\n");
+  testSetupPortalStreamsAndSurvives();
+  printf("PASS setup portal streams and survives OOM (#253)\n");
   testPinLegs();
   printf("PASS per-pin leg table (#189)\n");
   testSketchMultiPinGpio();

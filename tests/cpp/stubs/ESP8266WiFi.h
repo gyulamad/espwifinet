@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include "Arduino.h"
 
 class WiFiClient {
@@ -24,6 +26,7 @@ class WiFiClient {
   }
   size_t write(const uint8_t* buf, size_t n) {
     outgoing_.append(reinterpret_cast<const char*>(buf), n);
+    lastSent_.append(reinterpret_cast<const char*>(buf), n);
     return n;
   }
   size_t print(const char* s) { outgoing_ += s; return strlen(s); }
@@ -37,14 +40,41 @@ class WiFiClient {
   // test helpers
   void feed(const std::string& data) { incoming_ += data; }
   std::string sentAndClear() { std::string out; out.swap(outgoing_); return out; }
+  // #253: every byte ANY stub client wrote, so a test can assert what the
+  // glue sent (the slot owns its client copy - the bytes would otherwise be
+  // unreachable from outside).
+  static const std::string& lastSent() { return lastSent_; }
+  static void resetLastSent() { lastSent_.clear(); }
+
+ private:
+  static std::string lastSent_;
 };
+inline std::string WiFiClient::lastSent_;
 
 // WiFiServer: the tiny server surface the setup glue (#135) accepts requests
 // on (the real cores' WiFiServer begins on a port and hands out clients).
+// #253: a test "connects" a client by queueing it (feedClient); with none
+// pending a CLOSED client comes out, so the accept loop sees no phantom
+// connections.
 class WiFiServer {
  public:
   explicit WiFiServer(uint16_t) {}
   void begin() {}
   void stop() {}
-  WiFiClient available() { return WiFiClient(); }
+  WiFiClient available() {
+    if (pending_.empty()) {
+      WiFiClient idle;
+      idle.stop();
+      return idle;
+    }
+    WiFiClient c = pending_.front();
+    pending_.erase(pending_.begin());
+    return c;
+  }
+  static void feedClient(const WiFiClient& c) { pending_.push_back(c); }
+  static void clearClients() { pending_.clear(); }
+
+ private:
+  static std::vector<WiFiClient> pending_;
 };
+inline std::vector<WiFiClient> WiFiServer::pending_;
