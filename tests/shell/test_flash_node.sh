@@ -18,6 +18,11 @@
 #               that core's NVS caps blobs at 1984 bytes, below the node's
 #               4096-byte EEPROM blob, so every save would fail; nothing may
 #               be compiled;
+#   scenario 6b: the gate parses the REAL 'arduino-cli core list' output shape
+#               (task #285: the platform id is ONE field, 'esp32:esp32 1.0.6' -
+#               the shape #206 pinned for ota-deploy.sh): the refusal fires on
+#               a realistic two-platform core list, and the old '
+#               $1 == "esp32"' parse left it dead on every real machine;
 #   scenario 7: --board esp32 on a 2.x+ core -> the flow runs.
 #   --erase (task #173): the esptool binary/command spelling follows the
 #   installed esptool, so no deprecation warning is ever provoked:
@@ -262,11 +267,17 @@ else
 fi
 
 # ── scenario 6: --board esp32 on the 1.0.x core is refused (task #171) ──
-STUB_CORE_LIST="esp32 1.0.6" run_flash unknown-tabs --board esp32 --port /dev/null
+# task #285: the stub serves the REAL 'arduino-cli core list' shape - the
+# platform id is ONE field ('esp32:esp32 1.0.6', the shape #206 pinned). The
+# old stubs here served 'esp32 1.0.6', the plausible shorthand the old parse
+# happened to match - the exact stub-vs-tool-reality gap the Good-to-knows
+# records; on the real machine the old parse never matched at all.
+STUB_CORE_LIST="esp32:esp32 1.0.6" run_flash unknown-tabs --board esp32 --port /dev/null
 rc=$?
 out="$(cat "$tmp/out.txt" "$tmp/err.txt")"
 if [ "$rc" -eq 1 ] \
    && printf '%s' "$out" | grep -q "cannot hold the node's 4096-byte EEPROM blob" \
+   && printf '%s' "$out" | grep -q "('1.0.6')" \
    && ! printf '%s' "$out" | grep -q 'flashed.' \
    && [ ! -s "$tmp/stub.log" ]; then
   echo "[PASS] esp32 core 1.0.x: refused with the NVS 1984-byte blob explanation, nothing compiled"
@@ -276,8 +287,30 @@ else
   fail=1
 fi
 
+# ── scenario 6b: the gate reads the REAL one-field shape on a two-platform board (task #285) ──
+# A realistic core list carries every installed platform, each line 'id version' with the
+# FULLY QUALIFIED id; the esp32 gate must key on 'esp32:esp32' and refuse the 1.0.x line
+# beside it. On the pre-#285 parse this scenario does NOT refuse (the old awk looked for
+# a bare 'esp32' first field that the real tool never prints) - the negative control
+# runs the old script against this same stub, see the task report.
+STUB_CORE_LIST="esp8266:esp8266 3.1.2
+esp32:esp32 1.0.6" run_flash unknown-tabs --board esp32 --port /dev/null
+rc=$?
+out="$(cat "$tmp/out.txt" "$tmp/err.txt")"
+if [ "$rc" -eq 1 ] \
+   && printf '%s' "$out" | grep -q "cannot hold the node's 4096-byte EEPROM blob" \
+   && printf '%s' "$out" | grep -q "('1.0.6')" \
+   && [ ! -s "$tmp/stub.log" ]; then
+  echo "[PASS] esp32 gate: the real two-platform core list shape drives the 1.0.x refusal"
+else
+  echo "[FAIL] esp32 gate: exit $rc, expected the refusal from the real two-platform shape; output:"
+  printf '%s\n' "$out"; cat "$tmp/stub.log" 2>/dev/null
+  fail=1
+fi
+
 # ── scenario 7: --board esp32 on a 2.x core runs the flow ──
-STUB_CORE_LIST="esp32 2.0.17" run_flash unknown-tabs --board esp32 --port /dev/null
+# task #285: the stub serves the REAL one-field shape here too.
+STUB_CORE_LIST="esp32:esp32 2.0.17" run_flash unknown-tabs --board esp32 --port /dev/null
 rc=$?
 if [ "$rc" -eq 0 ] && grep -q 'compile --fqbn esp32:esp32:esp32' "$tmp/stub.log"; then
   echo "[PASS] esp32 core 2.x: compiled without the gate firing"

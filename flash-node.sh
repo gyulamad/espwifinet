@@ -133,7 +133,13 @@ command -v arduino-cli >/dev/null 2>&1 || die "arduino-cli not found - install i
 # flashing an uninstallable node; the esp8266 core has no such limit (a real
 # flash sector there).
 if [ "$BOARD" = esp32 ]; then
-  CORE_ESP32="$(arduino-cli core list 2>/dev/null | awk '$1 == "esp32" {print $2}')"
+  # task #285: the gate parses the REAL 'arduino-cli core list' output shape -
+  # the platform id is ONE field ('esp32:esp32 2.0.17'), the same shape #206
+  # pinned for ota-deploy.sh's core_installed(). The old parse ('$1 == "esp32"')
+  # expected the id as a separate first field, never matched the real output,
+  # left CORE_ESP32 empty on every real machine and the 1.0.x refusal below
+  # dead - a 1.0.x core sailed into the build and flashed an uninstallable node.
+  CORE_ESP32="$(arduino-cli core list 2>/dev/null | awk '$1 == "esp32:esp32" {print $2}')"
   case "$CORE_ESP32" in
     0.*|1.*) die "the installed esp32 core ('$CORE_ESP32') cannot hold the node's 4096-byte EEPROM blob (its NVS caps blobs at 1984 bytes) - upgrade: arduino-cli core update-index && arduino-cli core install esp32:esp32 (2.0.0 or newer)" ;;
   esac
