@@ -97,11 +97,12 @@ bash tests/stack_budget.sh || fail=1
 
 # #159: the installers and the flash/OTA automation are shell scripts - a
 # syntax check catches the broken-one-liner class of failure in CI.
-# (#252: install-dash.sh is gone - the dashboard installs through the
-# one-file install.php, which php -l covers in its own suite below.)
+# (#277: install-dash.sh is back - the file placement on the server is the
+# shell script's job again; the espdash folder's own install.php does the
+# app-level setup and php -l covers it in its own suite below.)
 echo ""
 echo "── install/flash/ota scripts: bash -n (#159) ──"
-for sh in install-relay.sh flash-node.sh ota-deploy.sh; do
+for sh in install-relay.sh install-dash.sh flash-node.sh ota-deploy.sh; do
   bash -n "$sh" || fail=1
 done
 
@@ -114,17 +115,18 @@ echo ""
 echo "── flash-node.sh port detection, erase names, verified upload (#165, #173, #174) ──"
 bash tests/shell/test_flash_node.sh || fail=1
 
-# #252: install-dash.sh is gone - the dashboard's shell-free installation
-# path is the one-file install.php (upload it into the web root, pick the
-# source, extract, hand over to the app's own setup.php). The suite drives
-# the REAL installer over a real php -S server: the bootstrap, the full zip
-# route (repository-wrapped and dashboard-flat shapes) with the app's
-# config.php never clobbered and the setup hand-off named, the first-run
-# contract (self-delete 404, the lock gate), the error + restart contract,
-# the zip-slip guard, the junk filtering, the no-dashboard refusal and the
-# GitHub bad-reference error (network permitting).
+# #277: the two installers are complements again - install-dash.sh places the
+# portal files on the server (copied with modes, ownership, PHP + curl check),
+# the espdash folder's own install.php does the app-level setup and disables
+# itself once the setup is complete. The suite drives the REAL script against
+# stub sudo/php/apt (the #206 stub pattern) and the REAL installer page over a
+# real php -S server: the script's happy path / re-run / NO_APT / wrong-dir
+# refusals, and install.php's contracts - the wizard hand-off while setup is
+# pending (no config written by the installer itself), the self-disable once a
+# valid config.php answers (file gone; the lock + refusal when the host refuses
+# the unlink), the already-configured gate, and the no-portal-files guidance.
 echo ""
-echo "── install.php dashboard installer (#252) ──"
+echo "── install-dash.sh + install.php portal installers (#277) ──"
 bash tests/shell/test_install_dash.sh || fail=1
 
     # COMPOSED (release round 11): #160 (v4) and #206 (v1) both rewrote

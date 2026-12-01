@@ -1,27 +1,46 @@
 #!/usr/bin/env bash
 #
-# tests/shell/test_install_dash.sh - Task #252 test suite for install.php
+# tests/shell/test_install_dash.sh - #277: the two portal installers are complements
 #
-# Evidence standard of this suite (the #249 pattern, adapted to the
-# dashboard's own setup.php flow):
-#   - parser lint: php -l on the installer
-#   - bootstrap pin: a docroot holding ONLY install.php serves the step-1
-#     source form (GitHub branch default develop + zip upload + destination
-#     folder default espdash), CSRF-carrying
-#   - E2E pins: the FULL flow over a real php -S server - zip upload of the
-#     repository package, the dashboard subtree extracted into espdash/,
-#     config.php NOT created (the app's own setup.php owns that step), the
-#     done page naming espdash/setup.php, and the installer GONE (self-delete)
-#   - contract pins: only-works-on-first-run (404 after success; the lock
-#     file + refusal gate when the unlink is refused), config.php in the
-#     destination is NEVER clobbered (and the done page then says the
-#     dashboard is already configured), error pages carry details + the
-#     restart link, the zip-slip guard, the junk-entry filtering, the
-#     no-dashboard-in-package refusal, and both accepted package shapes
-#     (repository-wrapped and dashboard-flat)
-#   - the GitHub source route is pinned for the bad-reference error (and
-#     skipped honestly when the sandbox has no outbound connectivity)
-#   - the removal pin: install-dash.sh is gone from the tree
+# The report's line: install-dash.sh puts the portal files ON THE SERVER (copy
+# php/espdash into the web root, modes, ownership, PHP + curl check) and the
+# espdash folder's own install.php does the APP-LEVEL SETUP (relay address, relay
+# key, first dashboard login) and disables itself once the setup is complete.
+# Round 12 lost the script and reshaped install.php into a code-fetching root
+# installer; this suite pins the restored division of labour. It drives the REAL
+# script (the #206 stub pattern: stub sudo / apt-get / php where the scenario
+# needs them) and the REAL installer page over a real php -S server:
+#
+#   install-dash.sh:
+#     - bash -n clean (run_tests.sh runs the same check)
+#     - the happy path: copies php/espdash - every php file INCLUDING install.php,
+#       README.txt, lib/ and assets/ - with 644/755 regardless of the umask, skips
+#       the web folder's own config.php, chowns the folder to the web user and
+#       prints the first-run installer's URL (espdash/install.php)
+#     - a re-run keeps an existing config.php byte-for-byte (the login is never
+#       touched)
+#     - without php on PATH: NO_APT=1 refuses naming the manual install; with a
+#       stub apt-get the install runs and the script continues past the check
+#     - from a directory that is not the repository root it refuses
+#
+#   install.php (in the espdash folder):
+#     - fresh portal, no config.php: a 302 hand-off to setup.php - the ONE
+#       credentials wizard - and the installer itself writes nothing (no
+#       config.php, no codeload/zip code left: the file-placement role is the
+#       script's)
+#     - the wizard completes for real over the server (stub relay answering
+#       /api/status with the key): config.php written, then install.php
+#       DISABLES ITSELF - the file is gone, the next request 404s
+#     - an already-configured portal: the installer says the portal is ready and
+#       self-disables on that first request too
+#     - a refused self-deletion leaves install.lock and the gate refuses every
+#       later request (pinned through the lock the branch produces: a directory
+#       that allows creating files but refuses unlinking cannot be arranged here
+#       without privileges)
+#     - a template config.php (CHANGE-ME values still in place): the hand-off
+#       carries the reason and the wizard renders it
+#     - no portal files around: the page names install-dash.sh and fetches
+#       nothing
 #
 # Usage:  tests/shell/test_install_dash.sh
 # Env:    PHP (default php)  CURL (default curl)
@@ -31,16 +50,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 PHP=${PHP:-php}
 CURL=${CURL:-curl}
-INSTALLER="$ROOT/install.php"
-
-# The installer is a PHP file: without any php runtime every pin below would
-# fail for the wrong reason. Skip honestly, exactly like run_tests.sh's
-# #144 php gate skips ("php checks skipped (no php)") - the PHP= env var
-# or PATH decides which runtime this suite uses.
-if ! command -v "$PHP" >/dev/null 2>&1; then
-    echo "install.php suite skipped (no php on PATH; set PHP=... to run it)"
-    exit 0
-fi
+DASH_SCRIPT="$ROOT/install-dash.sh"
+INSTALLER_SRC="$ROOT/php/espdash/install.php"
 
 SANDBOX=$(mktemp -d "${TMPDIR:-/tmp}/espdash-install-tests.XXXXXX")
 PASS=0
@@ -50,6 +61,7 @@ SRV_PID=""
 
 cleanup() {
     [ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null
+    chmod -R u+w "$SANDBOX" 2>/dev/null   # the read-only group dirs must let go
     rm -rf "$SANDBOX"
     return 0
 }
@@ -69,315 +81,261 @@ assert_no_file()   { if [ -e "$2" ]; then notok "$1 (unexpectedly present: $2)";
 
 # --- helpers ------------------------------------------------------------------
 
-# One server, many install roots: the docroot is the sandbox parent and every
-# test group lives in its own subdirectory (install.php resolves __DIR__, so
-# each group installs into ITS directory).
+PHPBIN=$(command -v "$PHP" 2>/dev/null || true)
+PHPDIR=$(dirname "${PHPBIN:-/nonexistent}")
+STUBBIN="$SANDBOX/stubbin"; mkdir -p "$STUBBIN"
+# The sudo-only stub dir (A3/A4): a PATH where the script's sudo is the
+# pass-through stub (the real one would ask for a password) and php does not
+# exist at all - which is the state both scenarios start from.
+SUDOBIN="$SANDBOX/sudobin"; mkdir -p "$SUDOBIN"
+cat > "$SUDOBIN/sudo" <<'EOF'
+#!/bin/sh
+exec "$@"
+EOF
+chmod +x "$SUDOBIN/sudo"
+
+# The stub apt-get (A4): "installs" php by dropping the module-list wrapper the
+# script's post-install check resolves through this same PATH entry.
+cat > "$SUDOBIN/apt-get" <<'EOF'
+#!/bin/sh
+cat > "$(dirname "$0")/php" <<'INNER'
+#!/bin/sh
+if [ "$1" = "-r" ]; then echo "8"; exit 0; fi
+if [ "$1" = "-m" ]; then printf 'Core\ncurl\ndate\njson\n'; exit 0; fi
+exit 0
+INNER
+chmod +x "$(dirname "$0")/php"
+echo "stub-apt: installed $*"
+exit 0
+EOF
+chmod +x "$SUDOBIN/apt-get"
+
+# Copies the tracked portal source into a group directory (install.php
+# resolves __DIR__, so every group installs into ITS directory).
+portal_into() {  # GROUP_DIR
+    mkdir -p "$1"
+    cp -r "$ROOT/php/espdash/." "$1/"
+}
+
 PORT=""
 BASE=""
+ROUTER="$SANDBOX/router.php"
 start_server() {
-    # A fresh port per run (a stale server from an earlier run must never
-    # answer for THIS sandbox), and the readiness probe fetches a file the
-    # sandbox actually holds - a bare / can 200 from anything.
     PORT=$((20000 + RANDOM % 20000))
     printf 'probe-%s\n' "$PORT" > "$SANDBOX/probe.txt"
-    BASE_CHECK="http://127.0.0.1:$PORT/probe.txt"
-    "$PHP" -S "127.0.0.1:$PORT" -t "$SANDBOX" >/dev/null 2>&1 &
+    # The router serves the sandbox statically and answers the stub relay's
+    # /api/status (php -S alone would not map that path to an index.php).
+    cat > "$ROUTER" <<'EOF'
+<?php
+$uri = $_SERVER['REQUEST_URI'] ?? '/';
+if (preg_match('#^/(g\d+)/stub-relay/api/status(\?.*)?$#', $uri)) {
+    header('Content-Type: application/json');
+    if (($_SERVER['HTTP_X_API_KEY'] ?? '') !== 'test-relay-key-1') { http_response_code(401); echo '{"error":"bad key"}'; exit; }
+    echo '{"devices":[{"id":"esp-1","online":true}]}';
+    exit;
+}
+return false;   // everything else: the static file the built-in server serves
+EOF
+    # Workers: the wizard PROBES the relay address from inside its own request,
+    # and the stub relay is this same server - one process would serve the POST
+    # and never answer the probe (a five-second deadlock every run).
+    PHP_CLI_SERVER_WORKERS=4 "$PHP" -S "127.0.0.1:$PORT" -t "$SANDBOX" "$ROUTER" >/dev/null 2>&1 &
     SRV_PID=$!
     for _ in $(seq 1 40); do
-        if "$CURL" -s -f "$BASE_CHECK" 2>/dev/null | grep -q "probe-$PORT"; then break; fi
+        if "$CURL" -s -f "http://127.0.0.1:$PORT/probe.txt" 2>/dev/null | grep -q "probe-$PORT"; then break; fi
         sleep 0.25
     done
-    if ! "$CURL" -s -f "$BASE_CHECK" 2>/dev/null | grep -q "probe-$PORT"; then
+    if ! "$CURL" -s -f "http://127.0.0.1:$PORT/probe.txt" 2>/dev/null | grep -q "probe-$PORT"; then
         echo "server did not start" >&2
         exit 1
     fi
     BASE="http://127.0.0.1:$PORT"
 }
 
-COOKIES="$SANDBOX/cookies.jar"
-
-# GETs a group's installer page and echoes the body.
+# GETs one group's installer page (headers included: the hand-off is a 302 with
+# a Location header): status code in the trailing marker, body on stdout.
 get_page() {  # GROUP
-    "$CURL" -s -b "$COOKIES" -c "$COOKIES" -w '\n__HTTP__%{http_code}' "$BASE/$1/install.php"
+    "$CURL" -s -i -w '\n__HTTP__%{http_code}' "$BASE/$1/install.php"
 }
-
-# Extracts the CSRF token from a page body.
-csrf_of() { printf '%s' "$1" | grep -o 'name="csrf" value="[^"]*"' | head -1 | sed 's/.*value="//;s/"//'; }
-
-# Extracts the trailing HTTP status marker.
 status_of() { printf '%s' "$1" | grep -o '__HTTP__[0-9]*$' | sed 's/__HTTP__//'; }
+body_of()  { printf '%s' "$1" | sed 's/__HTTP__[0-9]*$//'; }
+location_of() { printf '%s' "$1" | sed 's/__HTTP__[0-9]*$//' | grep -i '^location:' | head -1 | tr -d '\r' | sed 's/^[Ll]ocation: //'; }
 
-body_of() { printf '%s' "$1" | sed 's/__HTTP__[0-9]*$//'; }
-
-# Builds a repository-shaped fixture zip from the tracked files (the real
-# git-archive package: php/espdash/ among the repo root entries).
-build_repo_zip() {  # TARGET.zip [PREFIX_DIR]
-    local target=$1 prefix=$2
-    (cd "$ROOT" && git archive --format=zip HEAD) > "$target.orig.zip"
+# A valid config.php (the shape dash_setup_state calls 'ok') written by php -r.
+write_valid_config() {  # GROUP_DIR [RELAY_URL]
     "$PHP" -r '
-        $zip = new ZipArchive();
-        $zip->open($argv[1]);
-        $out = new ZipArchive();
-        $out->open($argv[2], ZipArchive::CREATE | ZipArchive::OVERWRITE);
-        $prefix = $argv[3];
-        for ($i = 0; $i < $zip->numFiles; $i++) {
-            $name = $zip->getNameIndex($i);
-            $content = $zip->getFromIndex($i);
-            if ($content === false) continue;
-            $out->addFromString($prefix === "" ? $name : $prefix . "/" . $name, $content);
-        }
-        $out->close(); $zip->close();
-    ' "$target.orig.zip" "$target" "$prefix"
-    rm -f "$target.orig.zip"
+$dir = $argv[1]; $relayUrl = $argv[2];
+$config = [
+    "relay_url" => $relayUrl,
+    "relay_key" => "a-real-relay-key-1",
+    "users" => ["admin" => password_hash("a-good-login-pass", PASSWORD_DEFAULT)],
+    "session_name" => "espdash",
+];
+file_put_contents($dir . "/config.php", "<?php\nreturn " . var_export($config, true) . ";\n");
+' "$1" "${2:-http://127.0.0.1:8080}"
 }
 
-# Builds a dashboard-shaped fixture zip (the php/espdash folder zipped by
-# itself, no wrapper): S5 does this inline from the repository zip.
-
 # ==========================================================================
-# S0. the removal: install-dash.sh is gone from the tree
+# A. install-dash.sh — the restored file-placement script
 # ==========================================================================
 
-assert_no_file "S0 install-dash.sh is removed" "$ROOT/install-dash.sh"
+bash -n "$DASH_SCRIPT"
+assert_eq "A0 install-dash.sh passes bash -n" "$?" "0"
+
+# A1. the happy path: real php on PATH, stub sudo, the web folder inside the sandbox.
+G="$SANDBOX/a1"; WEB="$G/www/espdash"; mkdir -p "$WEB"
+A1_LOG="$SANDBOX/a1.log"
+PATH="$PHPDIR:$SUDOBIN:$PATH" DASH_DIR="$WEB" DASH_USER="$(id -un)" NO_APT=0 \
+    bash "$DASH_SCRIPT" > "$A1_LOG" 2>&1
+assert_eq "A1 the script exits 0" "$?" "0"
+for f in index.php login.php devices.php logs.php ota.php settings.php status_json.php app.php setup.php install.php README.txt; do
+    assert_file "A1 copies $f" "$WEB/$f"
+done
+assert_file "A1 copies lib/Layout.php" "$WEB/lib/Layout.php"
+assert_file "A1 copies lib/SetupState.php (#277)" "$WEB/lib/SetupState.php"
+fmode=$(stat -c '%a' "$WEB/index.php" 2>/dev/null)
+assert_eq "A1 files land 644 regardless of the umask" "$fmode" "644"
+dmode=$(stat -c '%a' "$WEB" 2>/dev/null)
+assert_eq "A1 the folder lands 755" "$dmode" "755"
+owner=$(stat -c '%U' "$WEB" 2>/dev/null)
+assert_eq "A1 the folder belongs to the web user" "$owner" "$(id -un)"
+assert_contains "A1 prints the first-run installer's URL" "$(cat "$A1_LOG")" "/espdash/install.php"
+assert_absent "A1 does not print the old setup.php URL" "$(cat "$A1_LOG")" "espdash/setup.php"
+assert_no_file "A1 no config.php is invented by the script" "$WEB/config.php"
+
+# A2. a re-run keeps the web folder's own config.php byte-for-byte.
+G="$SANDBOX/a2"; WEB="$G/www/espdash"; mkdir -p "$WEB"
+printf '<?php return ["relay_key" => "the-operator-login-config"];' > "$WEB/config.php"
+BEFORE=$(cat "$WEB/config.php")
+PATH="$PHPDIR:$SUDOBIN:$PATH" DASH_DIR="$WEB" DASH_USER="$(id -un)" NO_APT=0 \
+    bash "$DASH_SCRIPT" > "$SANDBOX/a2.log" 2>&1
+assert_eq "A2 the re-run exits 0" "$?" "0"
+assert_eq "A2 the existing config.php is untouched" "$(cat "$WEB/config.php")" "$BEFORE"
+assert_contains "A2 the log says it kept the config" "$(cat "$SANDBOX/a2.log")" "keeping it"
+
+# A3. without php on PATH, NO_APT=1 refuses naming the manual install.
+#     The stub dir comes FIRST: the script's sudo must be the pass-through stub
+#     (the real one would ask for a password), and there must be no php for the
+#     check to fail into the NO_APT branch.
+G="$SANDBOX/a3"; WEB="$G/www/espdash"; mkdir -p "$WEB"
+PATH="$SUDOBIN:/usr/bin:/bin" DASH_DIR="$WEB" DASH_USER="$(id -un)" NO_APT=1 \
+    bash "$DASH_SCRIPT" > "$SANDBOX/a3.log" 2>&1
+assert_eq "A3 the NO_APT run exits 1" "$?" "1"
+assert_contains "A3 the refusal names the manual install" "$(cat "$SANDBOX/a3.log")" "install php and php-curl yourself"
+
+# A4. without php on PATH but with the stub apt-get, the script installs and continues.
+G="$SANDBOX/a4"; WEB="$G/www/espdash"; mkdir -p "$WEB"
+PATH="$SUDOBIN:/usr/bin:/bin" DASH_DIR="$WEB" DASH_USER="$(id -un)" NO_APT=0 \
+    bash "$DASH_SCRIPT" > "$SANDBOX/a4.log" 2>&1
+assert_eq "A4 the apt path exits 0" "$?" "0"
+assert_file "A4 the dashboard is copied after the stub install" "$WEB/index.php"
+assert_contains "A4 the log names the apt install" "$(cat "$SANDBOX/a4.log")" "installing php and php-curl via apt"
+
+# A5. from a directory that is not the repository root it refuses: the script
+#     cds to its own location, so the guard fires when the SCRIPT is copied
+#     somewhere else and run there.
+G="$SANDBOX/a5"; mkdir -p "$G"
+cp "$DASH_SCRIPT" "$G/install-dash.sh"
+PATH="$SUDOBIN:/usr/bin:/bin" DASH_DIR="$G/www" DASH_USER="$(id -un)" NO_APT=0 \
+    bash "$G/install-dash.sh" > "$SANDBOX/a5.log" 2>&1
+assert_eq "A5 the wrong-dir run exits 1" "$?" "1"
+assert_contains "A5 the refusal names the repository root" "$(cat "$SANDBOX/a5.log")" "run this from the repository root"
 
 # ==========================================================================
-# S1. lint + bootstrap: only install.php on the host
+# B. install.php — the first-run app-level setup, then self-disable
 # ==========================================================================
 
-"$PHP" -l "$INSTALLER" >/dev/null 2>&1
-assert_eq "S1 php -l install.php" "$?" "0"
+"$PHP" -l "$INSTALLER_SRC" >/dev/null 2>&1
+assert_eq "B0 php -l install.php" "$?" "0"
 
-G1="$SANDBOX/g1"; mkdir -p "$G1"
-cp "$INSTALLER" "$G1/install.php"
 start_server
 
-PAGE=$(get_page g1)
-assert_eq "S1 step1 renders with HTTP 200" "$(status_of "$PAGE")" "200"
-BODY=$(body_of "$PAGE")
-assert_contains "S1 step1 shows the source form" "$BODY" "step 1 of 1"
-assert_contains "S1 github default branch is develop" "$BODY" 'id="ref" value="develop"'
-assert_contains "S1 destination folder defaults to espdash" "$BODY" 'id="folder" value="espdash"'
-assert_contains "S1 offers the zip upload" "$BODY" 'type="file" name="zip"'
-assert_contains "S1 form carries a CSRF token" "$BODY" 'name="csrf" value="'
+# B1. a fresh portal: the hand-off to the ONE wizard, nothing written by the installer.
+G="$SANDBOX/g1"; portal_into "$G"
+RAW=$(get_page "g1")
+assert_eq "B1 a fresh portal hands off with a 302" "$(status_of "$RAW")" "302"
+assert_eq "B1 the hand-off points at setup.php" "$(location_of "$RAW")" "setup.php"
+assert_contains "B1 the fallback body names the wizard" "$(body_of "$RAW")" "Run the setup wizard"
+assert_no_file "B1 the installer itself writes no config.php" "$G/config.php"
+assert_absent "B1 the file-fetching role is gone" "$(body_of "$RAW")" "codeload"
+
+# B2. the wizard completes for real; then install.php disables itself.
+# The stub relay answers /api/status with the right key (served by the router):
+# 200 {"devices":[...]} for the right key, 401 otherwise.
+JAR="$SANDBOX/cookies-b2.jar"
+SETUP_PAGE=$("$CURL" -s -b "$JAR" -c "$JAR" "$BASE/g1/setup.php")
+CSRF=$(printf '%s' "$SETUP_PAGE" | grep -o 'name="csrf" value="[^"]*"' | head -1 | sed 's/.*value="//;s/"//')
+[ -n "$CSRF" ]
+assert_eq "B2 the wizard renders with a CSRF token" "$?" "0"
+DONE=$("$CURL" -s -b "$JAR" -c "$JAR" -X POST \
+    --data-urlencode "csrf=$CSRF" \
+    --data-urlencode "relay_url=http://127.0.0.1:$PORT/g1/stub-relay" \
+    --data-urlencode "relay_key=test-relay-key-1" \
+    --data-urlencode "username=admin" \
+    --data-urlencode "password=a-good-login-pass" \
+    --data-urlencode "password_confirm=a-good-login-pass" \
+    "$BASE/g1/setup.php")
+assert_contains "B2 the wizard completes" "$DONE" "Setup complete"
+assert_contains "B2 the relay probe named the accepted key" "$DONE" "relay reachable, key accepted"
+assert_file "B2 config.php exists after the wizard" "$G/config.php"
+VALID=$("$PHP" -r '$c=require $argv[1]; echo (isset($c["relay_url"],$c["relay_key"],$c["users"]["admin"]) && strpos((string)$c["relay_key"],"CHANGE-ME")!==0 && strpos((string)$c["users"]["admin"],"REPLACE-WITH")!==0) ? "ok" : "bad";' "$G/config.php")
+assert_eq "B2 the written config carries the login and the real key" "$VALID" "ok"
+
+RAW=$(get_page "g1")
+assert_eq "B2 the completed install answers 200 once" "$(status_of "$RAW")" "200"
+assert_contains "B2 the done page says the portal is ready" "$(body_of "$RAW")" "Portal ready"
+assert_contains "B2 the done page says the self-disable" "$(body_of "$RAW")" "deleted itself"
+assert_no_file "B2 install.php is gone (self-disable)" "$G/install.php"
+RAW=$(get_page "g1")
+assert_eq "B2 the next request after the self-disable is a 404" "$(status_of "$RAW")" "404"
+assert_no_file "B2 the clean path leaves no install.lock behind" "$G/install.lock"
+
+# B3. an already-configured portal: the first request says ready and self-disables too.
+G="$SANDBOX/g3"; portal_into "$G"
+write_valid_config "$G" "http://127.0.0.1:8080"
+RAW=$(get_page "g3")
+assert_eq "B3 the already-configured portal answers 200 once" "$(status_of "$RAW")" "200"
+assert_contains "B3 the page names the ready portal" "$(body_of "$RAW")" "Portal ready"
+assert_no_file "B3 install.php is gone after it" "$G/install.php"
+
+# B4. a refused self-deletion: the lock stands and the gate refuses every later request.
+#     (A directory that allows creating files but refuses unlinking cannot be arranged
+#     here without privileges, so the pin exercises the lock the branch produces.)
+G="$SANDBOX/g4"; portal_into "$G"
+write_valid_config "$G" "http://127.0.0.1:8080"
+printf 'locked\n' > "$G/install.lock"
+RAW=$(get_page "g4")
+assert_eq "B4 the lock gate answers 404" "$(status_of "$RAW")" "404"
+assert_contains "B4 the gate explains the lock" "$(body_of "$RAW")" "install.lock"
+assert_file "B4 the installer file survives behind the gate" "$G/install.php"
+
+# B5. a template config.php: the hand-off carries the reason to the wizard.
+G="$SANDBOX/g5"; portal_into "$G"
+printf '<?php return ["relay_url"=>"http://127.0.0.1:8080","relay_key"=>"CHANGE-ME-relay-key","users"=>["admin"=>"REPLACE-WITH-password_hash-OUTPUT"],"session_name"=>"espdash"];' > "$G/config.php"
+RAW=$(get_page "g5")
+assert_eq "B5 the template portal hands off with a 302" "$(status_of "$RAW")" "302"
+assert_eq "B5 the hand-off names the template state" "$(location_of "$RAW")" "setup.php?state=template"
+assert_contains "B5 the fallback body carries the reason" "$(body_of "$RAW")" "template values"
+
+# B6. no portal files around: the page names install-dash.sh and fetches nothing.
+G="$SANDBOX/g6"; mkdir -p "$G"
+cp "$INSTALLER_SRC" "$G/install.php"
+RAW=$(get_page "g6")
+assert_eq "B6 the no-portal page answers 200" "$(status_of "$RAW")" "200"
+assert_contains "B6 it names the file-placement script" "$(body_of "$RAW")" "install-dash.sh"
+assert_contains "B6 it names the manual copy" "$(body_of "$RAW")" "section 2"
+assert_absent "B6 it fetches nothing (no codeload, no zip upload)" "$(body_of "$RAW")" "codeload"
+assert_absent "B6 no zip form either" "$(body_of "$RAW")" "ZipArchive"
 
 # ==========================================================================
-# S2. the zip upload route, end to end (repository-wrapped package)
+# summary
 # ==========================================================================
 
-FIXZIP="$SANDBOX/fixture-repo.zip"
-build_repo_zip "$FIXZIP" "espwifinet-develop"
-
-PAGE=$(get_page g1)
-CSRF=$(csrf_of "$PAGE")
-RESP=$("$CURL" -s -b "$COOKIES" -c "$COOKIES" -F "csrf=$CSRF" -F "step=source" -F "folder=espdash" -F "mode=upload" -F "zip=@$FIXZIP" "$BASE/g1/install.php")
-assert_contains "S2 the install completes" "$RESP" "Install complete"
-assert_contains "S2 the extraction report counts files" "$RESP" "extracted into"
-assert_contains "S2 the done page hands over to setup.php" "$RESP" "espdash/setup.php"
-assert_file "S2 index.php extracted into espdash/" "$G1/espdash/index.php"
-assert_file "S2 setup.php extracted" "$G1/espdash/setup.php"
-assert_file "S2 app.php extracted" "$G1/espdash/app.php"
-assert_file "S2 config.example.php extracted" "$G1/espdash/config.example.php"
-assert_file "S2 lib extracted" "$G1/espdash/lib/Relay.php"
-assert_no_file "S2 no config.php created (setup.php owns that step)" "$G1/espdash/config.php"
-assert_no_file "S2 no wrapper directory left behind" "$G1/espwifinet-develop"
-assert_no_file "S2 no repo files outside the dashboard" "$G1/flash-node.sh"
-assert_no_file "S2 the relay source did not leak into the web folder" "$G1/espdash/../nodejs"
-assert_no_file "S2 the installer deleted itself" "$G1/install.php"
-
-# ==========================================================================
-# S3. only-works-on-first-run: 404 after the self-delete
-# ==========================================================================
-
-CODE=$("$CURL" -s -o /dev/null -w '%{http_code}' "$BASE/g1/install.php")
-assert_eq "S3 install.php answers 404 after the install" "$CODE" "404"
-
-# ==========================================================================
-# S4. the refused-unlink contract: lock file + refusal gate
-# ==========================================================================
-
-G4="$SANDBOX/g4"; mkdir -p "$G4"
-cp "$INSTALLER" "$G4/install.php"
-touch "$G4/install.lock"
-CODE=$("$CURL" -s -b "$COOKIES" -c "$COOKIES" -o "$SANDBOX/g4.out" -w '%{http_code}' "$BASE/g4/install.php")
-assert_eq "S4 the gate answers 200 with the refusal" "$CODE" "200"
-assert_contains "S4 the gate says already installed" "$(cat "$SANDBOX/g4.out")" "Already installed"
-assert_contains "S4 the gate asks for the leftover file to be deleted" "$(cat "$SANDBOX/g4.out")" "delete it"
-
-# ==========================================================================
-# S5. the dashboard-shaped zip (no wrapper) installs too
-# ==========================================================================
-
-G5="$SANDBOX/g5"; mkdir -p "$G5"
-cp "$INSTALLER" "$G5/install.php"
-build_repo_zip "$SANDBOX/repo-raw.zip" ""
-"$PHP" -r '
-    $src = new ZipArchive();
-    $src->open($argv[2]);
-    $out = new ZipArchive();
-    $out->open($argv[1], ZipArchive::CREATE | ZipArchive::OVERWRITE);
-    for ($i = 0; $i < $src->numFiles; $i++) {
-        $name = $src->getNameIndex($i);
-        $content = $src->getFromIndex($i);
-        if ($content === false) continue;
-        if (strpos($name, "php/espdash/") === 0) $out->addFromString(substr($name, strlen("php/espdash/")), $content);
-    }
-    $out->close(); $src->close();
-' "$SANDBOX/fixture-flat.zip" "$SANDBOX/repo-raw.zip"
-rm -f "$SANDBOX/repo-raw.zip"
-PAGE=$(get_page g5)
-CSRF=$(csrf_of "$PAGE")
-RESP=$("$CURL" -s -b "$COOKIES" -c "$COOKIES" -F "csrf=$CSRF" -F "step=source" -F "folder=espdash" -F "mode=upload" -F "zip=@$SANDBOX/fixture-flat.zip" "$BASE/g5/install.php")
-assert_contains "S5 the flat dashboard zip installs" "$RESP" "Install complete"
-assert_file "S5 index.php landed in the destination" "$G5/espdash/index.php"
-assert_file "S5 setup.php landed in the destination" "$G5/espdash/setup.php"
-
-# ==========================================================================
-# S6. config.php in the destination is never clobbered
-# ==========================================================================
-
-G6="$SANDBOX/g6"; mkdir -p "$G6"
-cp "$INSTALLER" "$G6/install.php"
-mkdir -p "$G6/espdash"
-cat > "$G6/espdash/config.php" <<'CFG'
-<?php
-return ['relay_url' => 'http://127.0.0.1:8080', 'relay_key' => 'kept-key-12345678', 'users' => ['admin' => 'kept-hash'], 'session_name' => 'espdash'];
-CFG
-BEFORE=$("$PHP" -r 'echo sha1_file($argv[1]);' "$G6/espdash/config.php")
-PAGE=$(get_page g6)
-CSRF=$(csrf_of "$PAGE")
-RESP=$("$CURL" -s -b "$COOKIES" -c "$COOKIES" -F "csrf=$CSRF" -F "step=source" -F "folder=espdash" -F "mode=upload" -F "zip=@$FIXZIP" "$BASE/g6/install.php")
-assert_contains "S6 the install onto a configured folder completes" "$RESP" "Install complete"
-assert_contains "S6 the done page says the config was kept" "$RESP" "already configured"
-assert_contains "S6 the done page points at the dashboard login" "$RESP" "espdash/index.php"
-AFTER=$("$PHP" -r 'echo sha1_file($argv[1]);' "$G6/espdash/config.php")
-assert_eq "S6 config.php untouched by the install" "$AFTER" "$BEFORE"
-assert_file "S6 the app files were still extracted around it" "$G6/espdash/index.php"
-
-# ==========================================================================
-# S7. the error contract: bad upload shows details + restart
-# ==========================================================================
-
-G7="$SANDBOX/g7"; mkdir -p "$G7"
-cp "$INSTALLER" "$G7/install.php"
-printf 'this is definitely not a zip archive\n' > "$SANDBOX/notazip.txt"
-PAGE=$(get_page g7)
-CSRF=$(csrf_of "$PAGE")
-RESP=$("$CURL" -s -b "$COOKIES" -c "$COOKIES" -F "csrf=$CSRF" -F "step=source" -F "folder=espdash" -F "mode=upload" -F "zip=@$SANDBOX/notazip.txt" "$BASE/g7/install.php")
-assert_contains "S7 the error page names the step" "$RESP" "Install - error"
-assert_contains "S7 the error shows the details" "$RESP" "not a readable zip archive"
-assert_contains "S7 the error offers the restart" "$RESP" "Restart the install process"
-PAGE=$("$CURL" -s -b "$COOKIES" -c "$COOKIES" -d "csrf=$CSRF" -d "step=restart" "$BASE/g7/install.php")
-assert_contains "S7 restarting reaches step 1 again" "$PAGE" "step 1 of 1"
-
-# ==========================================================================
-# S8. the zip-slip guard
-# ==========================================================================
-
-G8="$SANDBOX/g8"; mkdir -p "$G8"
-cp "$INSTALLER" "$G8/install.php"
-"$PHP" -r '
-$zip = new ZipArchive();
-$zip->open($argv[1], ZipArchive::CREATE | ZipArchive::OVERWRITE);
-$zip->addFromString("espwifinet-develop/php/espdash/index.php", "<?php // app\n");
-$zip->addFromString("espwifinet-develop/php/espdash/../../escaped.txt", "pwned");
-$zip->close();
-' "$SANDBOX/slip.zip"
-PAGE=$(get_page g8)
-CSRF=$(csrf_of "$PAGE")
-RESP=$("$CURL" -s -b "$COOKIES" -c "$COOKIES" -F "csrf=$CSRF" -F "step=source" -F "folder=espdash" -F "mode=upload" -F "zip=@$SANDBOX/slip.zip" "$BASE/g8/install.php")
-assert_contains "S8 the zip-slip entry is refused" "$RESP" "escapes the install folder"
-assert_no_file "S8 nothing escaped the docroot" "$SANDBOX/escaped.txt"
-assert_file "S8 the installer survived the abort" "$G8/install.php"
-
-# ==========================================================================
-# S9. a package without the dashboard is refused with a friendly error
-# ==========================================================================
-
-G9="$SANDBOX/g9"; mkdir -p "$G9"
-cp "$INSTALLER" "$G9/install.php"
-"$PHP" -r '
-$zip = new ZipArchive();
-$zip->open($argv[1], ZipArchive::CREATE | ZipArchive::OVERWRITE);
-$zip->addFromString("espwifinet-develop/README.md", "no dashboard here\n");
-$zip->addFromString("espwifinet-develop/flash-node.sh", "#!/bin/sh\n");
-$zip->close();
-' "$SANDBOX/nodash.zip"
-PAGE=$(get_page g9)
-CSRF=$(csrf_of "$PAGE")
-RESP=$("$CURL" -s -b "$COOKIES" -c "$COOKIES" -F "csrf=$CSRF" -F "step=source" -F "folder=espdash" -F "mode=upload" -F "zip=@$SANDBOX/nodash.zip" "$BASE/g9/install.php")
-assert_contains "S9 the no-dashboard package is refused" "$RESP" "does not contain the dashboard"
-assert_contains "S9 the refusal offers the restart" "$RESP" "Restart the install process"
-assert_no_file "S9 nothing was extracted" "$G9/espdash"
-
-# ==========================================================================
-# S10. junk entries some zip writers carry are not extracted
-# ==========================================================================
-
-G10="$SANDBOX/g10"; mkdir -p "$G10"
-cp "$INSTALLER" "$G10/install.php"
-"$PHP" -r '
-$zip = new ZipArchive();
-$zip->open($argv[1], ZipArchive::CREATE | ZipArchive::OVERWRITE);
-$zip->addFromString("espwifinet-develop/php/espdash/index.php", "<?php // app\n");
-$zip->addFromString("espwifinet-develop/__MACOSX/php/espdash/index.php.zipicns", "junk\n");
-$zip->addFromString("espwifinet-develop/php/espdash/.DS_Store", "junk\n");
-$zip->close();
-' "$SANDBOX/junk.zip"
-PAGE=$(get_page g10)
-CSRF=$(csrf_of "$PAGE")
-RESP=$("$CURL" -s -b "$COOKIES" -c "$COOKIES" -F "csrf=$CSRF" -F "step=source" -F "folder=espdash" -F "mode=upload" -F "zip=@$SANDBOX/junk.zip" "$BASE/g10/install.php")
-assert_contains "S10 the junk-carrying zip installs" "$RESP" "Install complete"
-assert_file "S10 the real file extracted" "$G10/espdash/index.php"
-assert_no_file "S10 no __MACOSX entry extracted" "$G10/espdash/../__MACOSX"
-assert_no_file "S10 no .DS_Store extracted" "$G10/espdash/.DS_Store"
-
-# ==========================================================================
-# S11. the GitHub route: the bad-reference error (needs outbound network)
-# ==========================================================================
-
-NET=$("$CURL" -s --max-time 8 -o /dev/null -w '%{http_code}' "https://codeload.github.com/gyulamad/espwifinet/zip/refs/heads/develop" 2>/dev/null)
-if [ "$NET" = "200" ]; then
-    G11="$SANDBOX/g11"; mkdir -p "$G11"
-    cp "$INSTALLER" "$G11/install.php"
-    PAGE=$(get_page g11)
-    CSRF=$(csrf_of "$PAGE")
-    RESP=$("$CURL" -s -b "$COOKIES" -c "$COOKIES" -d "csrf=$CSRF" -d "step=source" -d "folder=espdash" -d "mode=github" -d "ref=this-branch-does-not-exist-9x" --max-time 60 "$BASE/g11/install.php")
-    assert_contains "S11 a bad GitHub ref shows the friendly error" "$RESP" "HTTP 404"
-    assert_contains "S11 the bad-ref error offers the restart" "$RESP" "Restart the install process"
-    assert_no_file "S11 nothing extracted on a failed fetch" "$G11/espdash"
+echo ""
+if [ "$FAIL" -eq 0 ]; then
+    echo "ALL TESTS PASSED ($PASS checks)"
 else
-    ok "S11 skipped: no outbound connectivity to codeload.github.com (HTTP $NET)"
-fi
-
-# ==========================================================================
-# S12. the installed dashboard actually boots: the installer's output works
-# ==========================================================================
-
-# g1 holds a COMPLETE install (the repository-wrapped upload flow). Boot the
-# dashboard folder the way the operator would and pin the initial setup page -
-# the installer's output is not a file pile, it is the working hand-off point.
-# (No config.php exists, so setup.php must serve its form.)
-G1PORT=$((25000 + RANDOM % 20000))
-"$PHP" -S "127.0.0.1:$G1PORT" -t "$G1" >/dev/null 2>&1 &
-APP_PID=$!
-APP=""
-for _ in $(seq 1 40); do
-    APP=$("$CURL" -s "http://127.0.0.1:$G1PORT/espdash/setup.php" 2>/dev/null)
-    [[ "$APP" == *'name="relay_url"'* ]] && break
-    sleep 0.25
-done
-kill $APP_PID 2>/dev/null
-assert_contains "S12 the installed dashboard serves its setup form" "$APP" 'name="relay_url"'
-assert_contains "S12 the setup page carries the login fields" "$APP" 'name="username"'
-assert_absent "S12 no raw PHP error leaked into the page" "$APP" "Fatal error"
-
-# ==========================================================================
-# Summary
-# ==========================================================================
-
-printf '\n# result: %d passed, %d failed\n' "$PASS" "$FAIL"
-if [ "$FAIL" -gt 0 ]; then
-    printf '# failed pins:%s\n' "$FAILED_NAMES"
+    echo "FAILED ($FAIL of $((PASS + FAIL)) checks):"
+    printf '%s\n' "$FAILED_NAMES"
     exit 1
 fi
-exit 0

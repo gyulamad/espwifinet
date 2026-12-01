@@ -32,36 +32,11 @@ session_set_cookie_params([
 session_start();
 
 // ── what shape the install is in ──
-// Returns [state, reasons]: state is 'missing' (no config.php), 'template'
-// (exists but still carries example/unsafe values) or 'ok'.
-function dash_setup_state(string $dir): array
-{
-    $file = $dir . '/config.php';
-    if (!file_exists($file)) {
-        return ['missing', []];
-    }
-    $config = require $file;
-    if (!is_array($config)) {
-        return ['template', ['config.php does not return an array.']];
-    }
-    $reasons = [];
-    if (!isset($config['relay_url'], $config['relay_key'], $config['users'], $config['session_name'])) {
-        $reasons[] = 'config.php is missing one of the required keys (relay_url, relay_key, users, session_name).';
-    }
-    if (!is_array($config['users'] ?? null) || count($config['users']) === 0) {
-        $reasons[] = 'no dashboard login exists yet.';
-    } else {
-        foreach ($config['users'] as $user => $hash) {
-            if (!is_string($hash) || $hash === '' || strpos($hash, 'REPLACE-WITH') === 0) {
-                $reasons[] = "the password hash for \"$user\" is still the template placeholder.";
-            }
-        }
-    }
-    if (isset($config['relay_key']) && (strpos((string)$config['relay_key'], 'CHANGE-ME') === 0)) {
-        $reasons[] = 'relay_key still contains the example key.';
-    }
-    return (count($reasons) > 0) ? ['template', $reasons] : ['ok', []];
-}
+// (#277) The state check moved to lib/SetupState.php: the first-run installer
+// (install.php) consults the same function before it hands the operator here
+// and disables itself once it answers 'ok' - one copy of the check, so the two
+// entry pages can never disagree about whether the portal still needs setup.
+require_once __DIR__ . '/lib/SetupState.php';
 
 // Probes the relay: GET /api/status with the key. Classifies the failure so
 // the operator sees WHAT is wrong (address, key, or nothing listening).
