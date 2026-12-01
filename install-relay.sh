@@ -141,5 +141,8 @@ if [ -f "$RELAY_DIR/config.js" ]; then
     if (/CHANGE-ME/.test(c.relayKey + c.nodeKey)) console.log("  WARNING: keys still say CHANGE-ME - edit config.js!");
   ' "$RELAY_DIR"
 fi
-echo "  next: install the dashboard with ./install-dash.sh (INSTALL.md section 2)"
+echo "  next: the dashboard - ./install.sh installs the relay AND the"
+echo "        dashboard together on this machine; the dashboard lives on a"
+echo "        separate server? run ./install-dash.sh THERE (INSTALL.md"
+echo "        section 2 - the espdash folder's own install.php does the setup)"
 exit 0

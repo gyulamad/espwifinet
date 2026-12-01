@@ -42,6 +42,7 @@ complements: the shell script places the files, the web page sets them up.
 
 | automation | automates | what it does |
 | --- | --- | --- |
+| `./install.sh` | sections 1-2 | **the one-command install for the common case (#279)**: relay AND dashboard on the SAME machine (the Pi) — runs `install-relay.sh`, then `install-dash.sh`, stops at the first failure (each part's message and exit code kept); machines without systemd are handled (`NO_SYSTEMD=1` is set for you) |
 | `./install-relay.sh` | section 1 | copies the relay code into /opt/espwifinet/esp-relay, generates config.js with two fresh keys (printed once), installs and starts the systemd service, health-checks it, opens the firewall ports |
 | `./install-dash.sh` | section 2, steps 1-2 | makes sure PHP + the curl extension exist (apt when missing), copies `php/espdash` into the web folder with sane modes, hands the folder to the web server user (the setup writes `config.php` into it), prints the first-run installer's URL — an existing `config.php` is never touched, so a re-run is an update |
 | `install.php` (web, inside the dashboard folder) | section 2, step 3 | the portal's first-run installer: it walks the relay address, the relay key and the first dashboard login (checked against the live relay), writes `config.php` through the app's own setup flow and disables itself (self-delete, or an `install.lock` gate when the host refuses the unlink). `install-dash.sh` copies it with the other php files; it fetches nothing — the file placement is the script's job (#277) |
@@ -137,6 +138,10 @@ Data written by the relay (all inside the relay folder, add to your backups):
 - `firmware/` — the currently served OTA image + version + md5
 
 ## 2. Install the PHP dashboard
+
+On the same machine as the relay you do not run any of this by hand:
+`./install.sh` (section 0) runs this section's script for you, right after
+section 1.
 
 **This section is automated by two complements (#277)**: `install-dash.sh`
 puts the portal files on the server, and the dashboard folder's own

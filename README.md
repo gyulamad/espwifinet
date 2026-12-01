@@ -37,10 +37,13 @@ development (the Home automation project).
   install: a node whose first WiFi connect has never happened opens
   its own `espnode-setup-xxxxxx` WiFi where a phone picks the networks; the
   flash store is the node's only credential list.
-- **Scripts** (`install-relay.sh`, `install-dash.sh`, `flash-node.sh`,
-  `ota-deploy.sh`): the steps of INSTALL.md sections 1-2-3-5 automated
-  (task #159; the two dashboard installers are complements again since
-  #277) — the Pi-side relay installer, the dashboard file-placement script
+- **Scripts** (`install.sh`, `install-relay.sh`, `install-dash.sh`,
+  `flash-node.sh`, `ota-deploy.sh`): the steps of INSTALL.md sections
+  1-2-3-5 automated (task #159; the two dashboard installers are
+  complements again since #277) — the one-command install for the common
+  case (`install.sh`, #279: relay AND dashboard on the same machine, the
+  two half-installers in order, stopping at the first failure), the
+  Pi-side relay installer, the dashboard file-placement script
   (copies php/espdash into the web folder with sane modes, checks PHP +
   curl, hands the folder to the web user; an existing config.php is never
   touched, so a re-run is an update) and the dashboard folder's own

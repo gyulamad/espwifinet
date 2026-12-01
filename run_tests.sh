@@ -99,10 +99,11 @@ bash tests/stack_budget.sh || fail=1
 # syntax check catches the broken-one-liner class of failure in CI.
 # (#277: install-dash.sh is back - the file placement on the server is the
 # shell script's job again; the espdash folder's own install.php does the
-# app-level setup and php -l covers it in its own suite below.)
+# app-level setup and php -l covers it in its own suite below. #279: the
+# combined install.sh joins them - the one-command route is a script too.)
 echo ""
 echo "── install/flash/ota scripts: bash -n (#159) ──"
-for sh in install-relay.sh install-dash.sh flash-node.sh ota-deploy.sh; do
+for sh in install.sh install-relay.sh install-dash.sh flash-node.sh ota-deploy.sh; do
   bash -n "$sh" || fail=1
 done
 
@@ -128,6 +129,18 @@ bash tests/shell/test_flash_node.sh || fail=1
 echo ""
 echo "── install-dash.sh + install.php portal installers (#277) ──"
 bash tests/shell/test_install_dash.sh || fail=1
+
+# #279: install.sh - the ONE-COMMAND install for the common case (relay AND
+# dashboard on the same machine) - runs the two half-installers in order and
+# stops at the first failure. The suite drives the REAL scripts in user space
+# (the sudo shim + PATH surgery pattern): the combined run with the NO_SYSTEMD
+# auto-set on a machine without systemctl, both halves' summaries and the
+# installer URL on screen, the relay half failing before the dashboard is
+# touched, the dashboard half failing with the relay's state kept, and the
+# relay's closing pointer naming the three install routes.
+echo ""
+echo "── install.sh combined installer + relay pointer (#279) ──"
+bash tests/shell/test_install_scripts.sh || fail=1
 
     # COMPOSED (release round 11): #160 (v4) and #206 (v1) both rewrote
     # tests/shell/test_ota_deploy.sh from the same base, so the release
