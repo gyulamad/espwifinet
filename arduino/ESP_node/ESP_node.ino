@@ -491,8 +491,21 @@ void loop() {
 
   wifiMulti.ensure(); // scan → pick the strongest known network → connect
 
-  if (wifiMulti.connected()) {
-    if (!provisionedDone) {
+  // #278: the relay connection is serviced while the STATION is associated
+  // — including throughout a weak-signal roam scan (the scan is
+  // asynchronous and the association stays up). The old
+  // wifiMulti.connected() gate was the WifiMulti PHASE machine, which sits
+  // in Scanning for the whole scan, so every relay call (status reports,
+  // pump, ping answers) paused for the scan's duration; with 1 s status
+  // reports and a 3 s offline window (#191 settings defaults) the relay
+  // flipped the node offline and destroyed the live socket on the first
+  // scan that outlasted the window — the reported "Connects: 9 ... socket
+  // closed" churn on a weak-signal node, whose roam check runs every
+  // WIFI_ROAM_CHECK_MS precisely because the signal IS weak. The decision
+  // lives in relayLinkServiceable() (desktop-tested): a scan for a
+  // reconnect has no link to service, a hand-over re-associates anyway.
+  if (espnet::relayLinkServiceable(WiFi.status() == WL_CONNECTED)) {
+    if (!provisionedDone && wifiMulti.connected()) {
       // The FIRST successful WiFi connect: the first install is complete
       // (v2). Persisted at once, so a power cut cannot resurrect the setup
       // WiFi on a provisioned node.

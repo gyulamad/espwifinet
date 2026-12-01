@@ -24,7 +24,9 @@ let server = null;
 let tmpDir = null;
 const failures = [];
 
-function startRelayOn(dataDirOverride) {
+// extraEnv lets a block run its own relay shape (#278 shortens the ping so
+// the dead-link grace becomes testable) without touching the shared one.
+function startRelayOn(dataDirOverride, extraEnv = {}) {
   tmpDir = dataDirOverride || fs.mkdtempSync(path.join(os.tmpdir(), 'espwifinet-e2e-'));
   server = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
     cwd: ROOT,
@@ -39,6 +41,7 @@ function startRelayOn(dataDirOverride) {
       FIRMWARE_DIR: path.join(tmpDir, 'firmware'),
       OFFLINE_AFTER_MS: '1500',
       DISCOVERY_PORT: '0', // task #160's responder has its own e2e (test_discovery_e2e.js)
+      ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -550,6 +553,125 @@ async function main() {
     assert.deepStrictEqual(row.pins, [14]);
     const reconnected = await api(httpPort, 'GET', '/healthz');
     assert.strictEqual(reconnected.json.ok, true);
+  });
+
+  // ── #278: the presence window and the dead-link destroy are two contracts ──
+  // The reported node (WiFi at -85 dBm) reconnected 9 times in ~4 minutes,
+  // "socket closed" every time: the firmware pauses every relay call for the
+  // whole weak-signal roam scan (the association stays up), and with 1 s
+  // status reports / 3 s offline window (#191 settings defaults) the sweep
+  // flipped the record offline AND destroyed the LIVE socket at the window
+  // itself — every transient stall longer than the window became a forced
+  // redial. These steps run on a FRESH relay whose shape comes from env only
+  // (window seed 1500 ms, ping 1000 ms -> dead-link grace 4500 ms, sweep
+  // period 1500 ms): the sweep now flips the record offline at the window
+  // (the dashboard truth) but destroys the socket only after
+  // devices.deadLinkGraceMs (>= two ping rounds), and a record the sweep
+  // marked offline recovers the moment the SAME connection speaks again.
+  // (No settings POST here on purpose: on a fresh data dir the store's
+  // boot-time `existed` flag keeps the env seed governing until a restart,
+  // so the steps reason about the seed values, not the saved ones.)
+  stopRelay();
+  ({ nodePort, httpPort } = await startRelayOn(null, { PING_INTERVAL_MS: '1000' }));
+
+  // A node that mimics the firmware faithfully: answers pings only while its
+  // loop services the connection (a roam scan pauses reads AND writes — the
+  // bytes wait in the kernel on both sides), records the close event.
+  class StallingNode {
+    constructor(nodePort, deviceId) {
+      this.deviceId = deviceId;
+      this.received = [];
+      this.buffer = Buffer.alloc(0);
+      this.closeWasCalled = false;
+      this.closeAtMs = null;
+      this.connectedAtMs = null;
+      this.servicing = true; // false = the firmware's phase-Scanning pause
+      this.socket = new net.Socket();
+      this.socket.on('data', (chunk) => {
+        this.buffer = Buffer.concat([this.buffer, chunk]);
+        for (;;) {
+          if (this.buffer.length < 4) break;
+          const len = this.buffer.readUInt32BE(0);
+          if (this.buffer.length < 4 + len) break;
+          const payload = this.buffer.slice(4, 4 + len);
+          this.buffer = this.buffer.slice(4 + len);
+          const msg = JSON.parse(payload.toString('utf8'));
+          this.received.push(msg);
+          if (msg.type === 'ping' && this.servicing) this.send({ type: 'pong' });
+        }
+      });
+      this.socket.on('close', () => { this.closeWasCalled = true; this.closeAtMs = Date.now(); });
+      this.socket.on('error', () => { /* ECONNRESET etc. — the close flag is the evidence */ });
+      this.socket.connect(nodePort, '127.0.0.1');
+    }
+    send(obj) {
+      const json = Buffer.from(JSON.stringify(obj), 'utf8');
+      const head = Buffer.alloc(4);
+      head.writeUInt32BE(json.length, 0);
+      this.socket.write(Buffer.concat([head, json]));
+    }
+    status() {
+      this.send({ type: 'status', ssid: 'apucika', rssi: -85, heapFree: 13900, uptimeMs: Date.now(), gpioPin: 0, gpioState: 'on' });
+    }
+  }
+
+  await step('#278: a node that stalls past the offline window keeps its socket and recovers in place', async () => {
+    const node = new StallingNode(nodePort, 'node-stall');
+    await new Promise((resolve, reject) => { node.socket.once('connect', resolve); node.socket.once('error', reject); });
+    node.connectedAtMs = Date.now();
+    node.socket.write(`node-stall\t${NODE_KEY}\n`);
+    node.send({ type: 'hello', fw: 'd38f141', chip: 'esp8266' });
+    for (let i = 0; i < 4; ++i) { node.status(); await sleep(250); }
+    // the roam-scan stall: no writes, no reads/pongs, socket left open —
+    // exactly what the firmware's old phase-gated loop did for a scan.
+    // 2300 ms of silence exceeds the window (1500: the offline flip must
+    // happen) and stays below the grace (4500: the socket must survive),
+    // with the sweep's 1.5 s period guaranteeing a flip pass inside the
+    // silent zone.
+    node.servicing = false;
+    await sleep(2300);
+    const duringStall = await api(httpPort, 'GET', '/api/status');
+    const stallRow = duringStall.json.devices.find((x) => x.deviceId === 'node-stall');
+    assert.strictEqual(stallRow.online, false, 'the offline flip at the window is the dashboard truth');
+    // resume: the firmware's loop is back from the scan and reports again
+    node.servicing = true;
+    node.status();
+    await sleep(400);
+    const { json } = await api(httpPort, 'GET', '/api/status');
+    const row = json.devices.find((x) => x.deviceId === 'node-stall');
+    assert.strictEqual(row.online, true, 'the same live connection speaking again ends the offline period');
+    assert.strictEqual(node.closeWasCalled, false, 'the relay must not destroy a socket that stalled but survived the grace');
+    assert.strictEqual(row.connectCount, 1, 'no reconnect: a stall is not a drop');
+    assert.strictEqual(row.lastDisconnectReason, 'silent');
+    node.socket.destroy();
+  });
+
+  await step('#278: a link silent through the whole grace is destroyed — as a silent drop, not "socket closed"', async () => {
+    const node = new StallingNode(nodePort, 'node-dead');
+    await new Promise((resolve, reject) => { node.socket.once('connect', resolve); node.socket.once('error', reject); });
+    node.connectedAtMs = Date.now();
+    node.socket.write(`node-dead\t${NODE_KEY}\n`);
+    node.send({ type: 'hello', fw: 'd38f141', chip: 'esp8266' });
+    // A truly DEAD link (half-open: the node is gone without a RST) reads
+    // and writes NOTHING — no pongs either. A node that answered the relay's
+    // pings would keep refreshing its own presence (the pong is a live link
+    // proof) and must never be destroyed; this one is silent from here on.
+    node.servicing = false;
+    await sleep(300);
+    // window 1500 -> the flip; grace 4500 (three windows, two ping rounds) ->
+    // the destroy lands in [4500, 6000] ms after the last message. On the
+    // pre-#278 relay the destroy rode the window itself (~1.5-3 s), which
+    // this timing pin refuses.
+    const deadline = Date.now() + 9000;
+    while (!node.closeWasCalled && Date.now() < deadline) await sleep(100);
+    assert.strictEqual(node.closeWasCalled, true, 'a dead link must still be destroyed');
+    const silentFor = node.closeAtMs - node.connectedAtMs;
+    assert.ok(silentFor >= 4000, `the destroy must respect the grace (4500 ms); the link died after ${silentFor} ms`);
+    const { json } = await api(httpPort, 'GET', '/api/status');
+    const row = json.devices.find((x) => x.deviceId === 'node-dead');
+    assert.strictEqual(row.online, false);
+    assert.strictEqual(row.connectCount, 1, 'the relay did the destroy; the node never redialed');
+    assert.strictEqual(row.lastDisconnectReason, 'silent', 'a sweep destroy is a silent drop, not "socket closed"');
   });
 
   stopRelay();

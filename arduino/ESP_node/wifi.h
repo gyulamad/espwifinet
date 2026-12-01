@@ -61,6 +61,25 @@ struct WifiNetwork {
   const char* pass;
 };
 
+// ── #278: when the sketch may service the relay connection ──
+// The station's ASSOCIATION is the oracle, not the WifiMulti phase machine:
+// during a weak-signal roam scan the phase sits in Scanning for the whole
+// asynchronous scan while the association STAYS UP, so the old
+// connected()-only gate in the sketch's loop skipped every relay call
+// (status reports, message pump, ping answers) for seconds at a time. With
+// the #191 settings defaults (1 s status reports, 3 s offline window) the
+// relay flipped the node offline and destroyed the LIVE socket on the first
+// scan that outlasted the window — a weak-signal node reconnected on every
+// 30 s roam check (the reported "Connects: 9 ... socket closed" churn, task
+// #278). A scan for a RECONNECT runs with the station down (there is no
+// link to service), and a roam hand-over re-associates anyway, so the
+// association alone says whether the link can carry traffic right now.
+// Desktop-tested in tests/cpp/test_net_logic.cpp; the sketch's loop() calls
+// this with WiFi.status() == WL_CONNECTED.
+inline bool relayLinkServiceable(bool stationAssociated) {
+  return stationAssociated;
+}
+
 // Pure decision: the index into `known` of the STRONGEST network present in
 // the scan; -1 when none of the known networks are visible. Unused slots
 // (empty ssid) never match. First match wins ties so the choice is stable

@@ -29,4 +29,11 @@ module.exports = {
   // rule enforced on save); this entry only seeds the default until the
   // first settings save.
   offlineAfterMs: 45000,
+  // How often the relay pings connected-but-quiet nodes (half-open TCP link
+  // detection). #278: this also feeds the dead-link grace — the sweep
+  // destroys a silent-but-still-registered socket only after at least two
+  // ping rounds (see lib/devices.js deadLinkGraceMs), so a link that merely
+  // stalled past the offline window survives and recovers, while a truly
+  // dead one still gets cleaned up. Env override: PING_INTERVAL_MS (>= 250).
+  pingIntervalMs: 15000,
 };

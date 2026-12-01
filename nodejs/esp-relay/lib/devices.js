@@ -96,6 +96,25 @@ function rssiToBars(rssi) {
   return 0;
 }
 
+// #278: how long the relay waits before DESTROYING a still-registered but
+// silent socket. The presence window (offlineAfterMs) is the dashboard's
+// contract — the snapshot flips the row offline there. Destroying the TCP
+// socket is a different decision: it exists to force a node to redial a
+// dead link, and it used to ride the window itself — with the #191 settings
+// defaults (1 s status reports / 3 s window) any transient stall longer
+// than the window (a weak-signal roam scan's channel hops, a TCP
+// retransmission stall at -85 dBm, the OTA flash's blocking seconds) got a
+// live link destroyed and the node redialed: the reported "Connects: 9 ...
+// socket closed" churn. The grace gives a stalled link at least two full
+// ping rounds (the relay pings quiet nodes; an alive-but-stalled node
+// answers and its silence clock resets) before the relay gives up on it,
+// and never less than three presence windows. Pure and unit-tested.
+function deadLinkGraceMs(offlineWindowMs, pingIntervalMs) {
+  const w = Number.isInteger(offlineWindowMs) && offlineWindowMs > 0 ? offlineWindowMs : 0;
+  const p = Number.isFinite(pingIntervalMs) && pingIntervalMs > 0 ? pingIntervalMs : 0;
+  return Math.max(w * 3, p * 2);
+}
+
 // Builds the array the /api/status endpoint returns: one row per known
 // device, offline ones included (the operator should see that a node exists
 // but is down, not just an empty table). Rows are sorted by device id for a
@@ -165,5 +184,6 @@ module.exports = {
   applyHelloMessage,
   applyGpioAck,
   rssiToBars,
+  deadLinkGraceMs,
   buildSnapshot,
 };

@@ -125,6 +125,24 @@ function run() {
   assert.strictEqual(snap3[0].registered, false);
   assert.deepStrictEqual(snap3[0].pins, []);
   assert.deepStrictEqual(snap3[0].pinDesired, {});
+
+  // ── #278: the dead-link grace for the sweep's socket destroy ──
+  // Defaults (#191 settings defaults: 1 s reports / 3 s window, 15 s pings):
+  // two ping rounds win over three windows.
+  assert.strictEqual(d.deadLinkGraceMs(3000, 15000), 30000);
+  // A long window stretches the grace to three windows (the pre-#191 seed
+  // window 45000 with 15 s pings: 135 s, three windows).
+  assert.strictEqual(d.deadLinkGraceMs(45000, 15000), 135000);
+  // Exactly three windows when that is more than two ping rounds.
+  assert.strictEqual(d.deadLinkGraceMs(9000, 1000), 27000);
+  // Exactly two ping rounds when that is more than three windows (the e2e
+  // shape: window 1000, ping 1000 -> 3000).
+  assert.strictEqual(d.deadLinkGraceMs(1000, 1000), 3000);
+  // Non-finite / non-positive inputs fall back to the other side of the max
+  // (a config.js predating pingIntervalMs must not poison the grace).
+  assert.strictEqual(d.deadLinkGraceMs(3000, undefined), 9000);
+  assert.strictEqual(d.deadLinkGraceMs(undefined, 15000), 30000);
+  assert.strictEqual(d.deadLinkGraceMs(0, -5), 0);
 }
 
 module.exports = { run };

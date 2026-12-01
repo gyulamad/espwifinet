@@ -39,6 +39,7 @@ const baseConfig = (() => {
 })();
 const protocol = require('./lib/protocol');
 const devices = require('./lib/devices');
+const { deadLinkGraceMs } = require('./lib/devices');
 const discovery = require('./lib/discovery');
 const registry = require('./lib/registry');
 const { SettingsStore } = require('./lib/settings');
@@ -121,6 +122,10 @@ const logsError = (msg) => logs.append({ level: 'error', device: 'relay', msg })
 // ── Fleet state (memory) + persisted desired state (disk) ──
 const connected = new Map(); // deviceId -> net.Socket of the live connection
 const fleet = new Map(); // deviceId -> device info record (survives disconnects)
+// #278: sockets the liveness sweep itself destroyed. The close event of a
+// deliberate destroy fires asynchronously and must not re-label the drop
+// ('socket closed') over the reason the sweep had just written ('silent').
+const sweepDestroyed = new WeakSet();
 const GPIO_STATE_FILE = path.join(DATA_DIR, 'state.json');
 let desiredGpio = gpiostate.loadGpioState(GPIO_STATE_FILE, readJsonFile);
 
@@ -133,9 +138,19 @@ function deviceRecord(deviceId) {
   return dev;
 }
 
-function markSeen(deviceId) {
+function markSeen(deviceId, socket) {
   const dev = fleet.get(deviceId);
-  if (dev) dev.lastSeen = Date.now();
+  if (!dev) return;
+  dev.lastSeen = Date.now();
+  // #278: a record the sweep marked offline recovers the moment the SAME
+  // live connection speaks again. A stall past the presence window is not a
+  // disconnect — but only the auth handler used to set this flag back, so a
+  // node that stalled and resumed without redialing stayed offline forever
+  // until its next reconnect.
+  if (!dev.online && connected.get(deviceId) === socket) {
+    dev.online = true;
+    logs.append({ level: 'info', device: deviceId, msg: 'back online: the same connection resumed' });
+  }
 }
 
 // Sends one message object to a node's connection. Returns false when the
@@ -219,7 +234,11 @@ const nodeServer = net.createServer((socket) => {
     const dev = fleet.get(deviceId);
     if (dev) {
       dev.online = false;
-      dev.lastDisconnectReason = 'socket closed';
+      // #278: a socket the sweep itself destroyed is a 'silent' drop — the
+      // close event of the deliberate destroy used to overwrite the reason
+      // the sweep had just written, so every sweep kill surfaced to the
+      // operator as the generic 'socket closed'.
+      dev.lastDisconnectReason = sweepDestroyed.has(socket) ? 'silent' : 'socket closed';
     }
     logs.append({ level: 'info', device: deviceId, msg: 'disconnected' });
   });
@@ -298,7 +317,7 @@ const nodeServer = net.createServer((socket) => {
         continue;
       }
       handleNodeMessage(deviceId, msg);
-      markSeen(deviceId);
+      markSeen(deviceId, socket);
     }
     // Bound the leftover buffer: a node streaming garbage without length
     // prefixes would otherwise grow it forever.
@@ -353,13 +372,35 @@ function offlineAfterMs() {
 function sweepOnce() {
   const now = Date.now();
   const windowMs = offlineAfterMs();
+  // #278: the presence window and the destroy decision are TWO contracts.
+  // The window flips the DASHBOARD record offline (the node is not provably
+  // present). Destroying the TCP socket is the dead-link cleanup, and it
+  // used to ride the window itself: with the #191 settings defaults (1 s
+  // status reports / 3 s window) any transient stall slightly longer than
+  // the window got a LIVE link destroyed and the node redialed — the
+  // reported churn (a weak-signal node reconnected 9 times in ~4 minutes,
+  // "socket closed" every time; its roam scans stall the reporting exactly
+  // this way). A stalled-but-alive link now survives the dead-link grace
+  // (devices.deadLinkGraceMs: at least two ping rounds, three windows) and
+  // recovers the moment it speaks again (markSeen); a genuinely dead link
+  // still dies at the grace, as before, just a bit later.
+  const graceMs = deadLinkGraceMs(windowMs, PING_INTERVAL_MS);
   for (const dev of fleet.values()) {
-    if (dev.online && now - dev.lastSeen >= windowMs) {
+    const silentMs = now - dev.lastSeen;
+    if (dev.online && silentMs >= windowMs) {
       dev.online = false;
       dev.lastDisconnectReason = 'silent';
-      const sock = connected.get(dev.deviceId);
-      if (sock && !sock.destroyed) sock.destroy(); // force the node to redial a dead link
       logs.append({ level: 'warn', device: dev.deviceId, msg: 'marked offline: no messages' });
+    }
+    // The destroy check sits OUTSIDE the online guard: once the record is
+    // offline the device must still be revisited every sweep, so a link
+    // that stays silent through the grace is destroyed even though its
+    // offline flip already happened rounds ago.
+    const sock = connected.get(dev.deviceId);
+    if (sock && !sock.destroyed && silentMs >= graceMs) {
+      sweepDestroyed.add(sock);
+      sock.destroy(); // force the node to redial a dead link
+      logs.append({ level: 'warn', device: dev.deviceId, msg: `destroyed silent link after ${silentMs} ms (grace ${graceMs} ms)` });
     }
   }
 }
@@ -384,7 +425,15 @@ scheduleSweep();
 // Ping nodes that are connected but quiet, so half-open TCP links (typical
 // behind NAT routers that dropped the mapping) surface as reconnections
 // instead of zombie "online" rows.
-const PING_INTERVAL_MS = 15000;
+// #278: the interval is env-overridable (PING_INTERVAL_MS, >= 250 ms) so the
+// e2e suite can shorten the dead-link grace with it — the grace is
+// "at least two ping rounds". A non-finite / tiny value falls back to the
+// 15 s default (an operator config.js predating the key must not turn the
+// pinger into a busy loop).
+const PING_INTERVAL_MS = (() => {
+  const n = Number(envOr(process.env, 'PING_INTERVAL_MS', baseConfig.pingIntervalMs));
+  return Number.isFinite(n) && n >= 250 ? n : 15000;
+})();
 setInterval(() => {
   const now = Date.now();
   for (const [id, sock] of connected.entries()) {

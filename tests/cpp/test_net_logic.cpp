@@ -342,6 +342,26 @@ static void resetWifiStub() {
   WiFi.connectedRssi = 0;
 }
 
+// ── #278: the relay-connection service gate is the STATION's association,
+// not the WifiMulti phase machine. During a weak-signal roam scan the phase
+// sits in Scanning for the whole async scan while the association stays up:
+// the old connected()-only gate in the sketch's loop paused every relay call
+// (status reports, pump, pongs) for the scan's duration, and with 1 s
+// reports / 3 s offline window (#191 settings defaults) the relay flipped
+// the node offline and destroyed the LIVE socket on the first scan that
+// outlasted the window — the reported "Connects: 9 ... socket closed"
+// churn. The gate now consumes relayLinkServiceable(WiFi.status() ==
+// WL_CONNECTED); the loop() that calls it is compiled by testSketchCompiles
+// below, these pins hold the decision's contract itself.
+static void testRelayLinkServiceable() {
+  // associated: serviceable — the normal online flow AND the roam scan that
+  // the old gate starved (the regression this pin exists for)
+  assert(espnet::relayLinkServiceable(true) == true);
+  // not associated: nothing to service (reconnect scan, hand-over connect,
+  // a lost link before the next association)
+  assert(espnet::relayLinkServiceable(false) == false);
+}
+
 static void testWifiMulti() {
   espnet::RemoteLog lg;
   lg.begin(nullptr);
@@ -2094,6 +2114,8 @@ int main() {
   printf("PASS pump dispatch\n");
   testPickStrongest();
   printf("PASS pick strongest\n");
+  testRelayLinkServiceable();
+  printf("PASS relay link serviceable (#278)\n");
   testWifiMulti();
   printf("PASS wifi multi\n");
   testOtaCompile();
