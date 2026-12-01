@@ -128,6 +128,19 @@ function classifyMessage(payload) {
   return obj;
 }
 
+// True when the first buffered line is an HTTP request line whose target is
+// one of the firmware endpoints the OTA client fetches. Such a line can never
+// be a valid auth line — it carries no tab, and device ids (isDeviceIdValid)
+// cannot contain spaces — so diverting it to the HTTP server (#282) never
+// moves a real node connection. Every line that does not match keeps the
+// exact pre-#282 behaviour, including the 'bad auth line' reject for any
+// other stray HTTP.
+function isFirmwareHttpRequest(lineBuf) {
+  const line = lineBuf.toString('latin1').replace(/\r$/, '');
+  const m = /^[A-Za-z]+ (\S+) HTTP\/\d\.\d$/.exec(line);
+  return m !== null && m[1].startsWith('/firmware/');
+}
+
 module.exports = {
   MAX_MESSAGE_BYTES,
   MAX_AUTH_LINE_BYTES,
@@ -136,6 +149,7 @@ module.exports = {
   isAuthLineTooLong,
   parseAuthLine,
   isDeviceIdValid,
+  isFirmwareHttpRequest,
   isMessageLengthValid,
   encodeMessage,
   drainMessages,

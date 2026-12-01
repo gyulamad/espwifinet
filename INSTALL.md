@@ -452,6 +452,17 @@ from this document when `core list` lacks one, and stops with the by-hand
 commands only if that install fails. The section below is what it does, by
 hand.
 
+**The firmware endpoints answer on both relay listeners** (task #282). The
+node's OTA client fetches `http://<relay>:<port>/firmware/version` from the
+same port its stored setup uses for the push connection (7777 by default),
+while the endpoints are served by the HTTP API (8080) — so with the
+documented install the version check used to die on the raw TCP listener
+(`ota: version check failed, retry in 300 s` forever, the #278 log line).
+The relay now recognises a firmware HTTP request arriving on the node port
+and serves it from the same Express app; every other line on that port
+keeps the node protocol unchanged. No node or configuration change is
+needed — already-flashed nodes pick up OTA on their next check.
+
 **The published version rides inside the image (task #160).** A node checks
 the relay about once a minute and compares the SERVED version against what
 its own image reports (`FW_VERSION`). The deploy script therefore compiles

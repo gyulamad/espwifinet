@@ -158,6 +158,43 @@ class FakeNode {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Drives one HTTP request over a RAW TCP socket to the node port (#282):
+// exactly what ota.h does when it reuses the push connection's port for the
+// version check. Resolves { status, body } once the server closes the
+// connection (Connection: close), or { status: null, body: null } when the
+// relay destroys the socket without answering (the pre-#282 reject path and
+// the non-firmware diversion exclusion).
+function httpRequestOverTcp(nodePort, method, urlPath, timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    const socket = new net.Socket();
+    const chunks = [];
+    let done = false;
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({ status: null, body: null }), timeoutMs);
+    socket.on('error', () => finish({ status: null, body: null }));
+    socket.on('close', () => {
+      const raw = Buffer.concat(chunks);
+      const text = raw.toString('latin1');
+      const m = /^HTTP\/1\.[01] (\d{3})/.exec(text);
+      const bodyStart = raw.indexOf('\r\n\r\n');
+      finish({
+        status: m ? Number(m[1]) : null,
+        body: bodyStart === -1 ? null : raw.slice(bodyStart + 4),
+      });
+    });
+    socket.on('data', (c) => chunks.push(c));
+    socket.connect(nodePort, '127.0.0.1', () => {
+      socket.write(`${method} ${urlPath} HTTP/1.1\r\nHost: relay\r\nConnection: close\r\n\r\n`);
+    });
+  });
+}
+
 async function step(name, fn) {
   try {
     await fn();
@@ -494,6 +531,48 @@ async function main() {
     const buf = Buffer.from(await bres.arrayBuffer());
     assert.strictEqual(buf.length, IMAGE.length);
     assert.strictEqual(buf[0], 0xe9);
+  });
+
+  await step('#282: the firmware endpoints answer on the node TCP port too', async () => {
+    // The OTA client fetches http://<relay>:<port>/firmware/version from the
+    // SAME port the push connection uses (ota.begin() gets the node TCP port,
+    // the only one the flashed setup stores) while the endpoints are served
+    // by the HTTP API port — with the documented install the version check
+    // landed on the raw TCP listener and died as 'bad auth line' (the #278
+    // serial log line). The relay now recognises a firmware HTTP request
+    // line on the node port and hands the socket to the HTTP server, so an
+    // already-flashed node takes updates without any re-flash. The bytes
+    // must be identical to what the API port serves.
+    const viaHttp = await fetch(`http://127.0.0.1:${httpPort}/firmware/version?chip=esp8266`);
+    const viaTcp = await httpRequestOverTcp(nodePort, 'GET', '/firmware/version?chip=esp8266');
+    assert.strictEqual(viaTcp.status, 200);
+    assert.strictEqual(viaTcp.status, viaHttp.status);
+    assert.strictEqual(viaTcp.body.toString('utf8'), await viaHttp.text());
+
+    const apiBin = Buffer.from(await (await fetch(`http://127.0.0.1:${httpPort}/firmware/node.bin`)).arrayBuffer());
+    const tcpBin = await httpRequestOverTcp(nodePort, 'GET', '/firmware/node.bin');
+    assert.strictEqual(tcpBin.status, 200);
+    assert.ok(tcpBin.body.equals(apiBin), 'the node port must serve the same image bytes as the API port');
+  });
+
+  await step('#282: any other HTTP request on the node port is still a bad auth line', async () => {
+    // The diversion is only for /firmware/* request lines. A stray HTTP
+    // request for anything else keeps the exact pre-#282 behaviour: no HTTP
+    // response, the socket is destroyed like any unknown-key auth attempt.
+    const res = await httpRequestOverTcp(nodePort, 'GET', '/api/status');
+    assert.strictEqual(res.status, null);
+    assert.strictEqual(res.body, null);
+  });
+
+  await step('#282: the node protocol still works on the same port afterwards', async () => {
+    // The diverted connections must not have touched the raw protocol: a
+    // fresh node authenticates and receives its settings push on the port
+    // the firmware HTTP requests just used, then disconnects cleanly.
+    const node = new FakeNode(nodePort, 'node-282');
+    await node.connected;
+    node.auth();
+    await node.waitFor((m) => m.type === 'settings', 4000, 'settings push after the #282 diversion');
+    node.close();
   });
 
   await step('the settings-driven offline window marks a silent node offline', async () => {

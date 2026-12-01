@@ -19,6 +19,19 @@ function run() {
   assert.strictEqual(p.isAuthLineTooLong(257), true);
   assert.strictEqual(p.isAuthLineTooLong(200), false);
 
+  // ── #282: firmware HTTP request lines on the node port ──
+  assert.strictEqual(p.isFirmwareHttpRequest(Buffer.from('GET /firmware/version?chip=esp8266 HTTP/1.1')), true);
+  assert.strictEqual(p.isFirmwareHttpRequest(Buffer.from('GET /firmware/node.bin HTTP/1.1\r')), true); // CRLF tail
+  assert.strictEqual(p.isFirmwareHttpRequest(Buffer.from('GET /firmware/node-esp32.bin HTTP/1.1')), true);
+  assert.strictEqual(p.isFirmwareHttpRequest(Buffer.from('HEAD /firmware/version HTTP/1.1')), true);
+  assert.strictEqual(p.isFirmwareHttpRequest(Buffer.from('node-1\tsecret')), false); // a real auth line never matches
+  assert.strictEqual(p.isFirmwareHttpRequest(Buffer.from('GET /api/status HTTP/1.1')), false); // non-firmware path stays on the node protocol
+  assert.strictEqual(p.isFirmwareHttpRequest(Buffer.from('GET / HTTP/1.1')), false);
+  assert.strictEqual(p.isFirmwareHttpRequest(Buffer.from('GET /firmware/version')), false); // no HTTP version token
+  assert.strictEqual(p.isFirmwareHttpRequest(Buffer.from('GET /firmware/version HTML/1.1')), false);
+  assert.strictEqual(p.isFirmwareHttpRequest(Buffer.from('garbage')), false);
+  assert.strictEqual(p.isFirmwareHttpRequest(Buffer.from('')), false);
+
   // ── device id rules ──
   assert.strictEqual(p.isDeviceIdValid('node-1'), true);
   assert.strictEqual(p.isDeviceIdValid('ESP_123456.ab-c'), true);

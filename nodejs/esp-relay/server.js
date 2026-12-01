@@ -243,7 +243,7 @@ const nodeServer = net.createServer((socket) => {
     logs.append({ level: 'info', device: deviceId, msg: 'disconnected' });
   });
 
-  socket.on('data', (chunk) => {
+  const onData = (chunk) => {
     buffer = Buffer.concat([buffer, chunk]);
 
     if (!authed) {
@@ -256,6 +256,27 @@ const nodeServer = net.createServer((socket) => {
         }
         return; // wait for the rest of the line
       }
+
+      // ── #282: an HTTP request for a firmware endpoint landed on the node
+      // port. ota.h fetches http://<relay>:<port>/firmware/version from the
+      // SAME port the push connection uses — ota.begin() gets the node TCP
+      // port, the only one the flashed setup stores — while the endpoints
+      // are served by the HTTP API listener, so with the documented install
+      // the version check died here as 'bad auth line' and the node never
+      // took an update. Hand the whole socket to the HTTP server instead:
+      // unshift puts the consumed bytes back so the HTTP parser reads the
+      // stream from byte 0, emitting 'connection' makes it own the socket,
+      // and this handler stops listening, so the node protocol never sees
+      // the connection again. Such a line can never be a valid auth line
+      // (no tab, and device ids cannot contain spaces — isFirmwareHttpRequest).
+      if (protocol.isFirmwareHttpRequest(buffer.slice(0, lineEnd))) {
+        socket.removeListener('data', onData);
+        socket.unshift(buffer);
+        httpServer.emit('connection', socket);
+        socket.resume();
+        return;
+      }
+
       const parsed = protocol.parseAuthLine(buffer.slice(0, lineEnd));
       buffer = buffer.slice(lineEnd + 1);
       if (!parsed || !protocol.isDeviceIdValid(parsed.deviceId) || parsed.apiKey !== NODE_KEY) {
@@ -325,7 +346,8 @@ const nodeServer = net.createServer((socket) => {
       logs.append({ level: 'warn', device: deviceId, msg: 'unbuffered partial message overflow' });
       socket.destroy();
     }
-  });
+  };
+  socket.on('data', onData);
 
   function handleNodeMessage(id, msg) {
     const dev = fleet.get(id) || deviceRecord(id);
